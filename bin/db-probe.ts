@@ -1,7 +1,7 @@
 import { postgresStore } from "../lib/human/postgres";
 
 /**
- * The two guarantees, against the real database, run by hand.
+ * The guarantees, against the real database, run by hand.
  *
  * The checks prove these against a fake that models the same rules. This proves the
  * database enforces them, which is a different claim: a fake agrees with whoever
@@ -59,8 +59,22 @@ async function main() {
   const rows = await sql`SELECT used FROM human_usage WHERE identifier_digest = ${`${MARK}-shared`}`;
   check(rows.length === 1 && Number(rows[0].used) === 2, "and they are ONE row with a count of two, not two rows");
 
+  // The wallet's own first read, in its own table, under the same two rules: the
+  // limit inside the statement, and zero taking nothing.
+  const walletA = `${MARK}-wallet-A`;
+  check(await store.tryTakeWalletRead(walletA, day, 1), "a wallet's first read of the day is taken");
+  check(!(await store.tryTakeWalletRead(walletA, day, 1)), "and its second is refused at the limit");
+  check(!(await store.tryTakeWalletRead(`${MARK}-wallet-zero`, day, 0)), "and a wallet limit of zero takes nothing either");
+  const raced = await Promise.all(Array.from({ length: 8 }, () => store.tryTakeWalletRead(`${MARK}-wallet-raced`, day, 1)));
+  check(raced.filter(Boolean).length === 1, `eight first reads of one wallet arriving together yield one (${raced.filter(Boolean).length})`);
+  const walletRows = await sql`SELECT used FROM wallet_usage WHERE wallet_digest = ${walletA}`;
+  check(walletRows.length === 1 && Number(walletRows[0].used) === 1, "one row, with a count of one");
+  const personRows = await sql`SELECT 1 FROM human_usage WHERE identifier_digest LIKE ${MARK + "-wallet%"}`;
+  check(personRows.length === 0, "and nothing of the wallet's reached the person's table");
+
   await sql`DELETE FROM receipts WHERE payer LIKE ${MARK + "%"}`;
   await sql`DELETE FROM human_usage WHERE identifier_digest LIKE ${MARK + "%"}`;
+  await sql`DELETE FROM wallet_usage WHERE wallet_digest LIKE ${MARK + "%"}`;
   console.log(`\n  ${bad === 0 ? "all green" : `${bad} FAILED`}, probe rows removed`);
   process.exitCode = bad ? 1 : 0;
 }

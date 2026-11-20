@@ -13,6 +13,7 @@ import { ENROLLMENT_CALLS_PER_MINUTE, ENROLLMENT_WINDOW_MS, enrollmentThrottle }
 import { readFileSync } from "node:fs";
 import { AGENTBOOK_ADDRESS_WORLDCHAIN, setRegistryForTest } from "../lib/human/registry";
 import { capFrom, setCapForTest, standingBehind, takeFreeRead } from "../lib/human/cap";
+import { FREE_READS_PER_WALLET } from "../lib/human/store";
 import { ensureCredential } from "../lib/agent/credentials";
 import { enrolledSeam, setEnrolledForTest } from "../lib/agent/enrolled";
 import { fakeStore, fakeVerifications } from "./human";
@@ -364,10 +365,10 @@ export async function boardChecks(check: Check) {
     expiresAt: new Date(seamAt.getTime() + 86_400_000),
   });
   setClockForTest(() => seamAt);
-  setCapForTest({ registry: async () => 0n, store: fakeStore(), verifications: seamTable, freePerDay: 1 });
+  setCapForTest({ registry: async () => 0n, store: fakeStore(), verifications: seamTable, freePerWallet: 0, freePerPerson: 1 });
   check(await enrolledSeam()(ENROLLED_HERE), "299 · a wallet the page enrolled stands behind a person, where AgentBook says it does not");
   check(!(await enrolledSeam()(KNOWN_TO_NEITHER)), "299a · and a wallet neither source knows does not (negative control)");
-  setCapForTest({ registry: async () => 12345n, store: fakeStore(), verifications: seamTable, freePerDay: 1 });
+  setCapForTest({ registry: async () => 12345n, store: fakeStore(), verifications: seamTable, freePerWallet: 0, freePerPerson: 1 });
   check(await enrolledSeam()(KNOWN_TO_NEITHER), "299b · while AgentBook alone is still enough (negative control)");
   setCapForTest(null);
   setClockForTest(undefined);
@@ -1761,17 +1762,21 @@ export async function boardChecks(check: Check) {
   /*
    * WHAT DECLINING COSTS, MEASURED RATHER THAN PROMISED.
    *
-   * The card says a wallet that goes on without World ID pays for every read,
-   * earns no allowance and cannot propose. Each of those is a different mechanism
-   * and none of them is this page, so each is driven where it lives: the cap, the
-   * credential and the run.
+   * The card says a wallet that goes on without World ID pays for every read after
+   * the first of the day, earns no allowance beyond it and cannot propose. Each of
+   * those is a different mechanism and none of them is this page, so each is driven
+   * where it lives: the cap, the credential and the run. The cap runs with the
+   * numbers that ship, because what declining costs is a claim about those.
    */
   const DECLINED = "0x3333333333333333333333333333333333333333";
+  const declinedEnv = { HUMAN_ID_KEY: "k".repeat(40) } as never;
+  const declinedAt = new Date("2026-11-20T12:00:00Z");
   setRegistryForTest(async () => 0n);
-  setCapForTest({ registry: async () => 0n, store: fakeStore(), verifications: null, freePerDay: 2 });
-  const standing = await standingBehind(DECLINED, capFrom(), { HUMAN_ID_KEY: "k".repeat(40) } as never, new Date());
+  setCapForTest({ registry: async () => 0n, store: fakeStore(), verifications: null, freePerWallet: FREE_READS_PER_WALLET, freePerPerson: 2 });
+  const standing = await standingBehind(DECLINED, capFrom(), declinedEnv, declinedAt);
   check(standing === null, `326 · nobody stands behind a wallet that declined (${JSON.stringify(standing)})`);
-  check((await takeFreeRead(DECLINED)) === false, "326a · so it takes no free read, whatever the allowance is set to");
+  check((await takeFreeRead(DECLINED, declinedEnv, declinedAt)) === true, "326a · it still takes the first read of the day free, as every wallet does");
+  check((await takeFreeRead(DECLINED, declinedEnv, declinedAt)) === false, "326a2 · and no second, whatever the person's allowance is set to");
   const mintedFor = await ensureCredential(DECLINED, { store: null, names: null, at: new Date() });
   check(mintedFor === "none", "326b · and no credential is minted for it");
   // The run's own sentence for the stop, which is the state a declined wallet
@@ -1782,7 +1787,7 @@ export async function boardChecks(check: Check) {
     "326d · saying which step would change it");
   // The control: the same three mechanisms answer differently for a wallet the
   // registry does know, so none of the four above is true by construction.
-  setCapForTest({ registry: async () => 88888888888888888888n, store: fakeStore(), verifications: null, freePerDay: 2 });
+  setCapForTest({ registry: async () => 88888888888888888888n, store: fakeStore(), verifications: null, freePerWallet: 0, freePerPerson: 2 });
   const known = await standingBehind("0x4444444444444444444444444444444444444444", capFrom(), { HUMAN_ID_KEY: "k".repeat(40) } as never, new Date());
   check(known !== null && known.source === "agentbook", `326e · while a wallet AgentBook knows does stand behind one (negative control, ${JSON.stringify(known)})`);
   setCapForTest(null);
@@ -1825,8 +1830,9 @@ export async function boardChecks(check: Check) {
   const returningEnv = { HUMAN_ID_KEY: "k".repeat(40) } as never;
   setClockForTest(() => returningAt);
   setRegistryForTest(async () => 0n);
-  setCapForTest({ registry: async () => 0n, store: fakeStore(), verifications: returningTable, freePerDay: 2 });
-  check((await takeFreeRead(RETURNING, returningEnv, returningAt)) === false, "400c · and the allowance is closed to it, which is what declining costs");
+  setCapForTest({ registry: async () => 0n, store: fakeStore(), verifications: returningTable, freePerWallet: FREE_READS_PER_WALLET, freePerPerson: 2 });
+  check((await takeFreeRead(RETURNING, returningEnv, returningAt)) === true, "400c · its first read of the day is free, as every wallet's is");
+  check((await takeFreeRead(RETURNING, returningEnv, returningAt)) === false, "400c2 · and the allowance past it is closed to it, which is what declining costs");
 
   // It enrols, from the account. This is the row the page's own route writes.
   returningTable.rows.set(RETURNING.toLowerCase(), {
@@ -2124,7 +2130,7 @@ export async function boardChecks(check: Check) {
   });
   setClockForTest(() => freeAt);
   setRegistryForTest(async () => 0n);
-  setCapForTest({ registry: async () => 0n, store: freeStore, verifications: freeTable, freePerDay: 1 });
+  setCapForTest({ registry: async () => 0n, store: freeStore, verifications: freeTable, freePerWallet: 0, freePerPerson: 1 });
   const priceBefore = process.env.X402_PRICE;
   const payToBefore2 = process.env.X402_PAY_TO;
   process.env.X402_PRICE = "$0.01";
@@ -2151,14 +2157,14 @@ export async function boardChecks(check: Check) {
    * left it green, which is how that was found. Refilled, a second serving of the
    * same header can only be refused by the nonce.
    */
-  setCapForTest({ registry: async () => 0n, store: fakeStore(), verifications: freeTable, freePerDay: 2 });
+  setCapForTest({ registry: async () => 0n, store: fakeStore(), verifications: freeTable, freePerWallet: 0, freePerPerson: 2 });
   const replayed = await askFree(await headerFor());
   check(replayed.status !== 200, `416c · the same header served free twice is refused the second time (${replayed.status})`);
   // And the control: with that same refilled allowance, a fresh nonce is served,
   // so the refusal above is the nonce and not the allowance after all.
   const freshNonce = await askFree(await headerFor({ nonce: `0x${"8e".repeat(32)}` }));
   check(freshNonce.status === 200, `416c2 · while a fresh nonce on the same allowance is served (negative control, ${freshNonce.status})`);
-  setCapForTest({ registry: async () => 0n, store: freeStore, verifications: freeTable, freePerDay: 1 });
+  setCapForTest({ registry: async () => 0n, store: freeStore, verifications: freeTable, freePerWallet: 0, freePerPerson: 1 });
 
   // The allowance is spent now, so the same wallet with a fresh nonce goes to the
   // facilitator like any other read, and the facilitator is what refuses it.
@@ -2219,7 +2225,7 @@ export async function boardChecks(check: Check) {
    * the replay guard answering instead.
    */
   const refuses = async (what: string, over: Partial<{ to: string; value: string; validAfter: string; validBefore: string; nonce: string }>) => {
-    setCapForTest({ registry: async () => 0n, store: fakeStore(), verifications: freeTable, freePerDay: 1 });
+    setCapForTest({ registry: async () => 0n, store: fakeStore(), verifications: freeTable, freePerWallet: 0, freePerPerson: 1 });
     const before = facilitatorCalls;
     const answer = await askFree(await headerFor(over));
     return { status: answer.status, asked: facilitatorCalls - before, what };
@@ -2236,7 +2242,7 @@ export async function boardChecks(check: Check) {
   // And the control: with the allowance refilled and nothing else changed, the
   // same shape of request is served, so the four refusals above are the four
   // checks and not the fixture having run out of something.
-  setCapForTest({ registry: async () => 0n, store: fakeStore(), verifications: freeTable, freePerDay: 1 });
+  setCapForTest({ registry: async () => 0n, store: fakeStore(), verifications: freeTable, freePerWallet: 0, freePerPerson: 1 });
   const good = await askFree(await headerFor({ nonce: `0x${"5e".repeat(32)}` }));
   check(good.status === 200, `416l · while the same request with none of those faults is served (negative control, ${good.status})`);
 
@@ -2276,14 +2282,14 @@ export async function boardChecks(check: Check) {
    * asked. The first version of this guard compared the pinned address with
    * itself, which no fixture could ever break.
    */
-  setCapForTest({ registry: async () => 0n, store: fakeStore(), verifications: freeTable, freePerDay: 1 });
+  setCapForTest({ registry: async () => 0n, store: fakeStore(), verifications: freeTable, freePerWallet: 0, freePerPerson: 1 });
   process.env.X402_NETWORK = "eip155:11155111";
   resetServerForTest();
   const otherChain = await askFree(await headerFor({ nonce: `0x${"6e".repeat(32)}` }));
   check(otherChain.status !== 200, `416p · a deployment settling on another chain serves no free read (${otherChain.status})`);
   delete process.env.X402_NETWORK;
   resetServerForTest();
-  setCapForTest({ registry: async () => 0n, store: fakeStore(), verifications: freeTable, freePerDay: 1 });
+  setCapForTest({ registry: async () => 0n, store: fakeStore(), verifications: freeTable, freePerWallet: 0, freePerPerson: 1 });
   const backOnBase = await askFree(await headerFor({ nonce: `0x${"7e".repeat(32)}` }));
   check(backOnBase.status === 200, `416q · while the chain it is pinned for does (negative control, ${backOnBase.status})`);
 
@@ -2466,7 +2472,7 @@ export async function boardChecks(check: Check) {
    * have sat one press away from the control that accepts it. The short form is
    * the label; the full cost is in the reading.
    */
-  check(/>\s*Skip World ID, pay every read\s*</.test(stepSource), "421d · the decline says what it costs on its own label");
+  check(/>\s*Skip World ID, pay after the first read\s*</.test(stepSource), "421d · the decline says what it costs on its own label");
   check(/className="btn xv-action-outline ag-step-do"/.test(stepSource), "421e · as the outlined second, not the primary");
   check(/className="btn xv-action ag-primary ag-step-do"/.test(readFileSync("app/world-id-card.tsx", "utf8")),
     "421f · while verifying is the filled primary");
@@ -2480,9 +2486,28 @@ export async function boardChecks(check: Check) {
   check(stepModal.length > 0 && stepBody.length > 0, `421g · the step and its reading are found apart (negative control, ${stepBody.length}/${stepModal.length})`);
   check(/\{KEEPS_SENTENCE\}/.test(stepModal) && !/KEEPS_SENTENCE/.test(stepBody),
     "421h · what Zenbit keeps is in the reading and nowhere in the step");
-  check(/no free allowance, no name is issued, and a\s*\n?\s*run stops before proposing/.test(stepModal.replace(/\s+/g, " ").replace(/no free allowance, no name is issued, and a run stops before proposing/, "no free allowance, no name is issued, and a run stops before proposing")) || /no free allowance, no name is issued, and a run stops before proposing/.test(stepModal.replace(/\s+/g, " ")),
+  check(/every read after the first of the day settles, there is no free allowance past it, no name is issued, and a run stops before proposing/.test(stepModal.replace(/\s+/g, " ")),
     "421i · and the full cost of skipping is there too");
   check(!/free allowance/.test(stepBody), "421j · with none of that cost loose in the step");
+
+  /*
+   * THE FIRST READ THE PAGE PROMISES IS THE ONE THE CAP GIVES.
+   *
+   * The decline's label, its reading, the way back, the home card and the stop for
+   * an unfunded wallet all say the first read of the day stays free. That is true
+   * only while every wallet's own allowance is one, which is why that number is a
+   * constant beside the variable and not a variable. Counted over what renders, with
+   * comments stripped, and pinned to the count read when the sentences were
+   * written, so a promise added or dropped is a change somebody has to look at.
+   */
+  const shellSource = readFileSync("app/app-shell.tsx", "utf8");
+  const shellRendered = shellSource.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
+  const firstReadPromises = (shellRendered.match(/\bfirst (read|of the day)\b/g) ?? []).length;
+  const firstReadMentions = (shellSource.match(/\bfirst (read|of the day)\b/g) ?? []).length;
+  check(firstReadMentions > firstReadPromises,
+    `466 · the strip removes the comments that mention it (negative control, ${firstReadMentions} in the file, ${firstReadPromises} rendered)`);
+  check(firstReadPromises === 5, `466a · the page promises the first read of the day in five places (${firstReadPromises})`);
+  check(FREE_READS_PER_WALLET === 1, `466b · and the cap gives every wallet exactly one, so each promise holds (${FREE_READS_PER_WALLET})`);
   check(/onClick=\{\(\) => details\.current\?\.showModal\(\)\}/.test(stepBody),
     "421k · the reading opens as a modal rather than as a panel that pushes the step down");
   check(/>\s*See details\s*</.test(stepBody), "421l · from a text control that says so");

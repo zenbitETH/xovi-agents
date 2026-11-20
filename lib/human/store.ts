@@ -105,12 +105,25 @@ export type HumanStore = {
   tryTakeFreeRead(identifier: string, window: string, limit: number): Promise<boolean>;
 
   /**
-   * Delete usage rows older than the retention period.
+   * Take one of a wallet's own free reads, or refuse, under the same rule and for
+   * the same reason as the person's: one statement, with the limit inside it.
+   *
+   * A separate counter in a separate table, because it answers another question.
+   * The person's counter is keyed on who stands behind a wallet and this one on the
+   * wallet, and a row in one never stands for a row in the other. What it is given
+   * is a keyed digest of the address, never the address.
+   */
+  tryTakeWalletRead(walletDigest: string, window: string, limit: number): Promise<boolean>;
+
+  /**
+   * Delete usage rows older than the retention period, the person's and the
+   * wallet's.
    *
    * On the write path rather than on a schedule, because a schedule is a thing that
    * can be switched off without anybody noticing and this one is a declared period
-   * in a privacy notice. A row is per person per day and is useless the moment its
-   * day has passed, so the period is an outer bound rather than a need.
+   * in a privacy notice. A row is per person or per wallet per day and is useless
+   * the moment its day has passed, so the period is an outer bound rather than a
+   * need.
    */
   forgetOlderThan(days: number, now: Date): Promise<void>;
   /**
@@ -126,9 +139,20 @@ export function utcDay(now: Date): string {
 }
 
 /**
- * Free reads a day per person, as ruled, and the one place the number is written.
- * `HUMAN_FREE_READS_PER_DAY` overrides it; this is what an unset or empty one means.
+ * The free reads a day, as ruled, and the one place either number is written.
+ *
+ * Two allowances, counted apart. Every wallet's first read of the UTC day is free,
+ * whoever stands behind it, counted against the wallet. Past it, a wallet a person
+ * stands behind draws on that person's allowance, counted against the person, so a
+ * second wallet of one person gets its own first read and no second allowance.
+ * Every read after both settles.
+ *
+ * The wallet's number is a constant and not a variable: the page tells somebody who
+ * skips World ID that the first read of the day is still free, and that sentence
+ * would be false under any other value. The person's number is the default of
+ * `HUMAN_FREE_READS_PER_DAY`, which is what an unset or empty one means.
  */
+export const FREE_READS_PER_WALLET = 1;
 export const FREE_READS_PER_PERSON = 1;
 
 /**

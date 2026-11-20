@@ -173,7 +173,7 @@ export async function credentialChecks(check: Check) {
   });
   const table = fakeVerifications();
   const registry = fakeRegistry({ [REC]: HUMAN_A });
-  setCapForTest({ registry: registry.read, store: fakeStore(), verifications: table, freePerDay: 2 });
+  setCapForTest({ registry: registry.read, store: fakeStore(), verifications: table, freePerWallet: 0, freePerPerson: 2 });
   const T0 = new Date("2026-09-13T12:00:00Z");
   let clock = T0;
   setClockForTest(() => clock);

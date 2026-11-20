@@ -17,7 +17,7 @@ import { loadLedger, unrefused } from "../lib/agent/ledger";
 import { ATTEMPTS, buildPayer, payingFetch } from "../lib/agent/pay";
 import { PROPOSAL_KEYS, UnproposableWindow, propose, toProposal } from "../lib/agent/propose";
 import { humanBehind } from "../lib/human/registry";
-import { FABRICATED_TX, FREE_READS_PER_PERSON, FabricatedReceipt, assertNotFabricated, freeReadsPerPerson, utcDay } from "../lib/human/store";
+import { FABRICATED_TX, FREE_READS_PER_PERSON, FREE_READS_PER_WALLET, FabricatedReceipt, type HumanStore, assertNotFabricated, freeReadsPerPerson, utcDay } from "../lib/human/store";
 import { applyEmbargo, dropsForEmbargo, embargoedAliases } from "../lib/windows/embargo";
 import { SnapshotUnavailable, loadSnapshot } from "../lib/windows/snapshot";
 import { windowProblems } from "../lib/windows/types";
@@ -25,10 +25,10 @@ import { PaymentMisconfigured, buildServer, paymentHeaderFrom, resetServerForTes
 import { startFakeFacilitator } from "./facilitator";
 import { startFakeIngest } from "./ingest";
 import { AGENT_ONE, AGENT_OTHER, AGENT_TWO, AGENT_UNREGISTERED, HUMAN_A, fakeRegistry, fakeStore } from "./human";
-import { RETENTION_DAYS, recordSettlement, setCapForTest, takeFreeRead } from "../lib/human/cap";
+import { RETENTION_DAYS, capFrom, recordSettlement, setCapForTest, takeFreeRead } from "../lib/human/cap";
 import { MAX_PER_PAYMENT } from "../lib/agent/spend";
 import { postgresStore } from "../lib/human/postgres";
-import { NoDerivationKey, deriveIdentifier } from "../lib/human/derive";
+import { NoDerivationKey, deriveIdentifier, deriveWallet } from "../lib/human/derive";
 import { anchorChecks } from "./anchor";
 import { mcpChecks } from "./mcp";
 import { pageChecks } from "./page";
@@ -613,7 +613,7 @@ async function main() {
   // calls, and only a counter can hold it.
   let asked = 0;
   const counting = { ...store, recordReceipt: async () => { asked++; return true; } };
-  setCapForTest({ registry: null as never, store: counting as never, verifications: null, freePerDay: 0 });
+  setCapForTest({ registry: null as never, store: counting as never, verifications: null, freePerWallet: 0, freePerPerson: 0 });
   const refusal = await capturingWarn(() => recordSettlement(fabricated));
   check(asked === 0, "100c · and recordSettlement never reaches the store with it");
   check(refusal.warned.length === 1 && /ledger guard/.test(refusal.warned[0]) && refusal.warned[0].includes(FABRICATED_TX),
@@ -691,11 +691,15 @@ async function main() {
   const payerB = buildPayer({ AGENT_PRIVATE_KEY: `0x${"b2".repeat(32)}` });
   check(payerA.address !== payerB.address, "104 · the two agents are different addresses (negative control)");
   const capStore = fakeStore();
+  // The wallet's own first read is off here, so these checks see the person's
+  // counter alone; the two counters together, at the numbers that ship, are driven
+  // through this same route after 112b.
   setCapForTest({
     registry: fakeRegistry({ [payerA.address]: HUMAN_A, [payerB.address]: HUMAN_A }).read,
     store: capStore,
     verifications: null,
-    freePerDay: 2,
+    freePerWallet: 0,
+    freePerPerson: 2,
   });
 
   const free1 = await payingFetch(ROUTE_URL, payerA, routeFetch2);
@@ -745,6 +749,37 @@ async function main() {
   check(capStore.receipts.length === 2,
     "112b · and it is recorded, which is what makes the restored hash above load-bearing");
 
+  /*
+   * THE FIRST READ OF THE DAY, THROUGH THE ROUTE, AT THE NUMBERS THAT SHIP.
+   *
+   * The numbers are read off `capFrom` with the seam cleared, so this runs what a
+   * deployment runs rather than a value written into the check. A wallet nobody
+   * stands behind is served its first read with nothing settled, and its second
+   * read settles: the gift and the rail, one after the other, on one payer.
+   */
+  setCapForTest(null);
+  const shippedAtRoute = capFrom({ HUMAN_ID_KEY: process.env.HUMAN_ID_KEY });
+  const firstReadStore = fakeStore();
+  setCapForTest({
+    registry: fakeRegistry().read,
+    store: firstReadStore,
+    verifications: null,
+    freePerWallet: shippedAtRoute.freePerWallet,
+    freePerPerson: shippedAtRoute.freePerPerson,
+  });
+  const newcomer = buildPayer({ AGENT_PRIVATE_KEY: `0x${"d4".repeat(32)}` });
+  const settlesBefore = fac2.hits.settle;
+  const newcomerFirst = await payingFetch(ROUTE_URL, newcomer, routeFetch2);
+  check(newcomerFirst.status === 200 && fac2.hits.settle === settlesBefore,
+    `462 · a wallet nobody stands behind is served its first read of the day with nothing settled (${newcomerFirst.status}, ${fac2.hits.settle - settlesBefore} settled)`);
+  check(firstReadStore.walletCounted === 1 && firstReadStore.counted === 0,
+    `462a · counted against the wallet and against no person (${firstReadStore.walletCounted}/${firstReadStore.counted})`);
+  const newcomerSecond = await payingFetch(ROUTE_URL, newcomer, routeFetch2);
+  check(newcomerSecond.status === 200 && fac2.hits.settle === settlesBefore + 1,
+    `462b · and its second read settles, which is the rail (${fac2.hits.settle - settlesBefore} settled)`);
+  check(firstReadStore.receipts.length === 1 && firstReadStore.receipts[0].payer.toLowerCase() === newcomer.address.toLowerCase(),
+    "462c · leaving one receipt, for the read that was paid");
+
   setCapForTest(null);
   await fac2.close();
   void seen2;
@@ -776,6 +811,145 @@ async function main() {
   check(kept.counted === 2, "126 · two days of usage exist (negative control)");
   await kept.forgetOlderThan(RETENTION_DAYS, today);
   check(kept.counted === 1, `127 · and the one past ${RETENTION_DAYS} days is forgotten, without a scheduler`);
+
+
+  console.log("\n  the first read of the day, for every wallet\n");
+
+  /*
+   * Two allowances, counted apart and asked in order: the wallet's own first read,
+   * whoever stands behind it, and past it the allowance of the person who stands
+   * behind the wallet. Driven at the numbers `capFrom` ships, read off it with the
+   * seam cleared rather than written into the check.
+   */
+  setCapForTest(null);
+  const WKEY = { HUMAN_ID_KEY: "e".repeat(64) };
+  const shippedCounts = capFrom(WKEY);
+  check(shippedCounts.freePerWallet === FREE_READS_PER_WALLET && FREE_READS_PER_WALLET === 1 && shippedCounts.freePerPerson === FREE_READS_PER_PERSON,
+    `451 · a deployment gives every wallet one free read a day and a person the configured number beyond it (${shippedCounts.freePerWallet}/${shippedCounts.freePerPerson})`);
+
+  const WDAY = new Date("2026-11-20T15:00:00Z");
+  const walletStore = fakeStore();
+  const shippedCap = (store: HumanStore) =>
+    setCapForTest({ registry: fakeRegistry().read, store, verifications: null, freePerWallet: shippedCounts.freePerWallet, freePerPerson: shippedCounts.freePerPerson });
+  shippedCap(walletStore);
+  const take = (payer: string, at: Date = WDAY, env: Record<string, string> = WKEY) => takeFreeRead(payer, env, at);
+
+  check((await take(AGENT_UNREGISTERED)) === true, "452 · a wallet nobody stands behind takes its first read of the day free");
+  check(walletStore.walletCounted === 1 && walletStore.counted === 0,
+    `452a · counted against the wallet and against no person (${walletStore.walletCounted}/${walletStore.counted})`);
+  check((await take(AGENT_UNREGISTERED)) === false, "452b · and its second read settles");
+
+  check((await take(AGENT_ONE)) === true && walletStore.counted === 0, "453 · a wallet a person stands behind takes its own first read, leaving the person's untouched");
+  check((await take(AGENT_ONE)) === true && walletStore.counted === 1, `453a · then a second, from the person's allowance (${walletStore.counted})`);
+  check((await take(AGENT_ONE)) === false, "453b · and its third settles");
+  check((await take(AGENT_TWO)) === true, "454 · the same person's second wallet takes its own first read");
+  check((await take(AGENT_TWO)) === false,
+    "454a · and settles its second, because the person's allowance is the person's and the first wallet drew it");
+
+  const SECOND_STRANGER = "0x5555555555555555555555555555555555555553";
+  check((await take(SECOND_STRANGER)) === true, "455 · another wallet nobody stands behind has a first read of its own");
+  const mixedCase = `0x${"aBcDeF0123".repeat(4)}`;
+  check((await take(mixedCase)) === true && (await take(mixedCase.toLowerCase())) === false,
+    "455a · and one wallet in two spellings is one wallet, so the checksummed and lowercase forms share a first read");
+  check((await take(AGENT_UNREGISTERED, new Date("2026-11-21T00:00:01Z"))) === true,
+    "456 · the next UTC day, the first read is free again");
+
+  const walletHexes = [AGENT_UNREGISTERED, AGENT_ONE, AGENT_TWO, SECOND_STRANGER, mixedCase].map(a => a.slice(2).toLowerCase());
+  const keysHeld = walletStore.walletKeys;
+  check(keysHeld.length >= 5, `457 · the wallet counter holds rows (negative control for the read, ${keysHeld.length})`);
+  check(keysHeld.every(k => /^[0-9a-f]{64}$/.test(k)) && !keysHeld.some(k => walletHexes.some(h => k.includes(h))),
+    "457a · every one of them a fixed width digest, and none of them carrying an address");
+  check(deriveWallet(AGENT_ONE, WKEY) !== deriveWallet(AGENT_ONE, { HUMAN_ID_KEY: "f".repeat(64) }),
+    "457b · keyed, so the same wallet derives differently under a different key");
+  const beforeMalformed = walletStore.walletCounted;
+  check((await take("0x1234")) === false && walletStore.walletCounted === beforeMalformed,
+    "457c · a payer that is not a twenty byte address opens no counter of its own");
+  const beforeKeyless = walletStore.walletCounted;
+  check((await take("0x5555555555555555555555555555555555555554", WDAY, { HUMAN_ID_KEY: "" })) === false && walletStore.walletCounted === beforeKeyless,
+    "458 · with no key no wallet read is taken either, so every read settles");
+
+  /*
+   * THE ORDER IS WALLET FIRST, AND IT IS OBSERVABLE.
+   *
+   * Asked the other way round, a person's allowance would be spent on a first read
+   * the wallet's own would have covered. One wallet reads once; a second wallet of
+   * the same person then reads twice and both are free, and the person's counter
+   * moved once. Take the person's first and the second wallet's second read settles.
+   */
+  const orderStore = fakeStore();
+  shippedCap(orderStore);
+  await take(AGENT_ONE);
+  const secondWallet = [await take(AGENT_TWO), await take(AGENT_TWO)];
+  check(secondWallet.every(Boolean) && orderStore.counted === 1,
+    `461 · a person's allowance is not spent on a read the wallet's own covers (${secondWallet.join(", ")}; person ${orderStore.counted})`);
+
+  /*
+   * A WALLET COUNTER THAT DOES NOT ANSWER COSTS THE WALLET'S READ, AND SAYS SO.
+   *
+   * The deployment whose code is ahead of its schema: the person's table exists and
+   * the wallet's does not. The person's allowance must still be reached, and the
+   * failure must be heard, by its code and never by a value that would carry the
+   * digest into a log.
+   */
+  const brokenWallet: HumanStore = {
+    ...fakeStore(),
+    tryTakeWalletRead: async () => {
+      throw Object.assign(new Error(`relation "wallet_usage" does not exist ${"9".repeat(64)}`), { code: "42P01" });
+    },
+  };
+  shippedCap(brokenWallet);
+  const errorsHeard: string[] = [];
+  const realError = console.error;
+  console.error = (...parts: unknown[]) => void errorsHeard.push(parts.map(String).join(" "));
+  let personReached = false;
+  let strangerUnderFailure = true;
+  try {
+    personReached = await take(AGENT_OTHER);
+    strangerUnderFailure = await take(AGENT_UNREGISTERED);
+  } finally {
+    console.error = realError;
+  }
+  check(personReached, "464 · a wallet counter that throws costs the wallet's read and not the person's allowance");
+  check(!strangerUnderFailure, "464a · while a wallet nobody stands behind settles under the same failure (negative control)");
+  check(errorsHeard.length === 2 && errorsHeard.every(l => l.includes("42P01")),
+    `464b · and each request says so, by the error's code (${errorsHeard.length}: ${errorsHeard[0] ?? "nothing heard"})`);
+  check(!errorsHeard.some(l => l.includes("9".repeat(64)) || walletHexes.some(h => l.toLowerCase().includes(h))),
+    "464c · with neither the error's message nor any address in what it says");
+
+  const keptWallet = fakeStore();
+  await keptWallet.tryTakeWalletRead("w", "2026-09-08", 5);
+  await keptWallet.tryTakeWalletRead("w", "2026-07-01", 5);
+  check(keptWallet.walletCounted === 2, "463 · two days of a wallet's usage exist (negative control)");
+  await keptWallet.forgetOlderThan(RETENTION_DAYS, today);
+  check(keptWallet.walletCounted === 1, `463a · and the one past ${RETENTION_DAYS} days is forgotten with the person's rows`);
+  setCapForTest(null);
+
+  /*
+   * WHAT HOLDS THE WALLET'S COUNT IN A DEPLOYMENT IS A STATEMENT AND A KEY, IN FILES.
+   *
+   * The fake above models one statement; it agrees with whoever wrote it. What
+   * refuses a second first read in production is the insert's ON CONFLICT landing
+   * on the primary key the migration declares, with the limit inside both arms, so
+   * both are read here.
+   */
+  const walletMigration = "sql/0010_wallet_usage.sql";
+  check(existsSync(walletMigration), `460 · the migration is ${walletMigration}, the next number after the nine`);
+  const walletDdl = existsSync(walletMigration) ? readFileSync(walletMigration, "utf8").replace(/--.*$/gm, "") : "";
+  const walletCreates = walletDdl.match(/CREATE (TABLE|UNIQUE INDEX|INDEX)/g) ?? [];
+  check(walletCreates.length > 0 && walletCreates.length === (walletDdl.match(/IF NOT EXISTS/g) ?? []).length,
+    `460a · every create in it is IF NOT EXISTS, so applying it twice is applying it once (${walletCreates.length})`);
+  const walletColumns = [...(walletDdl.match(/CREATE TABLE IF NOT EXISTS wallet_usage \(([\s\S]*?)\);/)?.[1] ?? "").matchAll(/^\s+([a-z_]+)\s/gm)].map(m => m[1]);
+  check(walletColumns.join(",") === "wallet_digest,window_day,used",
+    `460b · the table holds a digest, a day and a count, and nothing else (${walletColumns.join(",") || "none"})`);
+  check(/PRIMARY KEY \(wallet_digest, window_day\)/.test(walletDdl),
+    "460c · keyed on the digest and the day, which is what the insert's ON CONFLICT lands on");
+  const pgSource = readFileSync("lib/human/postgres.ts", "utf8").replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
+  const walletTake = /tryTakeWalletRead:[\s\S]*?RETURNING used`/.exec(pgSource)?.[0] ?? "";
+  check(walletTake.length > 0, `460d · the wallet's take is found in the store (negative control for the read, ${walletTake.length})`);
+  check(/ON CONFLICT \(wallet_digest, window_day\) DO UPDATE/.test(walletTake) && /WHERE \$\{limit\}::int > 0/.test(walletTake) && /WHERE wallet_usage\.used < \$\{limit\}::int/.test(walletTake),
+    "460e · one statement naming that key, with the limit on the insert and on the update");
+  check(/DELETE FROM wallet_usage WHERE window_day < current_date - \$\{days\}::int/.test(pgSource),
+    "460f · and the retention deletes the wallet's rows past the period, as it does the person's");
 
   /*
    * The spend ceiling must not refuse the ruled price.
