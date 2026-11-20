@@ -40,7 +40,7 @@ async function main() {
     // away, and saying so here is cheaper than rediscovering it.
     if (result.status === 200) {
       throw new Error(
-        "200 without settlement: every wallet's first read of the UTC day is free, and a registered human has an allowance past it. Run the probe again from a payer the registry does not know, or set HUMAN_FREE_READS_PER_DAY=0 on the endpoint and run it again from a registered one",
+        "200 without settlement: every wallet's first read of the UTC day is free, and a registered human has an allowance past it. Run the probe again from the same payer within the same UTC day: its second read settles when nobody stands behind it, and a registered payer's settles once its allowance is spent, or at the second read with HUMAN_FREE_READS_PER_DAY=0 set on the endpoint",
       );
     }
     throw new Error(`nothing settled: ${JSON.stringify(result.body)}`);

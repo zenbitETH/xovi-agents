@@ -22,3 +22,11 @@ CREATE TABLE IF NOT EXISTS wallet_usage (
   used           integer NOT NULL,
   PRIMARY KEY (wallet_digest, window_day)
 );
+
+-- The retention deletes by day on every free read, and the primary key leads with
+-- the digest, so without this the delete reads the whole table each time, and this
+-- table grows by one row a day for every keypair that takes a free read. On a scratch
+-- Postgres 16 holding forty days of five thousand digests the delete planned a
+-- sequential scan without it and an index scan with it. The nonce table carries the
+-- same index for the same delete.
+CREATE INDEX IF NOT EXISTS wallet_usage_window_day ON wallet_usage (window_day);

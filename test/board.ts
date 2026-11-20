@@ -9,7 +9,7 @@ import { type RunMark, type RunRow, recordRun, runsStoreFrom, setRunsStoreForTes
 import { type RunOutcome, type RunStep, runOutcome } from "../lib/agent/run";
 import { POST as namePOST } from "../app/api/agent/name/route";
 import { setClockForTest } from "../lib/human/clock";
-import { ENROLLMENT_CALLS_PER_MINUTE, ENROLLMENT_WINDOW_MS, enrollmentThrottle } from "../lib/human/throttle";
+import { ENROLLMENT_CALLS_PER_MINUTE, ENROLLMENT_WINDOW_MS, enrollmentThrottle, freeReadClientThrottle, freeReadSharedThrottle } from "../lib/human/throttle";
 import { readFileSync } from "node:fs";
 import { AGENTBOOK_ADDRESS_WORLDCHAIN, setRegistryForTest } from "../lib/human/registry";
 import { capFrom, setCapForTest, standingBehind, takeFreeRead } from "../lib/human/cap";
@@ -2137,6 +2137,10 @@ export async function boardChecks(check: Check) {
   process.env.X402_PAY_TO = PAY_TO;
   process.env.HUMAN_ID_KEY = "k".repeat(40);
   resetServerForTest();
+  // Every request here comes from one client and the clock is frozen, so the free
+  // read throttle is emptied first or it answers for the reads before these.
+  freeReadClientThrottle.reset();
+  freeReadSharedThrottle.reset();
 
   const askFree = async (header: string) =>
     windowsGET(new Request("http://127.0.0.1/api/agent/windows", { headers: { "PAYMENT-SIGNATURE": header } }));

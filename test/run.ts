@@ -24,7 +24,17 @@ import { windowProblems } from "../lib/windows/types";
 import { PaymentMisconfigured, buildServer, paymentHeaderFrom, resetServerForTest } from "../lib/x402";
 import { startFakeFacilitator } from "./facilitator";
 import { startFakeIngest } from "./ingest";
-import { AGENT_ONE, AGENT_OTHER, AGENT_TWO, AGENT_UNREGISTERED, HUMAN_A, fakeRegistry, fakeStore } from "./human";
+import { AGENT_ONE, AGENT_OTHER, AGENT_TWO, AGENT_UNREGISTERED, HUMAN_A, fakeRegistry, fakeStore, fakeVerifications } from "./human";
+import { setNonceStoreForTest } from "../lib/human/nonces";
+import {
+  FREE_READ_ASKS_PER_CLIENT_PER_MINUTE,
+  FREE_READ_ASKS_PER_MINUTE,
+  FREE_READ_WINDOW_MS,
+  clientKeyOf,
+  freeReadAdmitted,
+  freeReadClientThrottle,
+  freeReadSharedThrottle,
+} from "../lib/human/throttle";
 import { RETENTION_DAYS, capFrom, recordSettlement, setCapForTest, takeFreeRead } from "../lib/human/cap";
 import { MAX_PER_PAYMENT } from "../lib/agent/spend";
 import { postgresStore } from "../lib/human/postgres";
@@ -638,7 +648,7 @@ async function main() {
   check(FREE_READS_PER_PERSON === 1 && freeReadsPerPerson({}) === FREE_READS_PER_PERSON,
     `102 · unset, a person's free count is the ruled one a day (${freeReadsPerPerson({})})`);
   check(freeReadsPerPerson({ HUMAN_FREE_READS_PER_DAY: "3" }) === 3 && freeReadsPerPerson({ HUMAN_FREE_READS_PER_DAY: "0" }) === 0,
-    "102a · and it can be set, to zero as well, which is the switch the paid demonstration uses");
+    "102a · and it can be set, to zero as well, which switches off the person's allowance and leaves each wallet's first read free");
   const notCounts = ["banana", "-1", "1.5", "1e1", "0x10", "1000000"];
   const tookOne = notCounts.filter(v => freeReadsPerPerson({ HUMAN_FREE_READS_PER_DAY: v }) !== FREE_READS_PER_PERSON);
   check(tookOne.length === 0, `103 · a value that is not a plain count falls back rather than becoming one (${tookOne.join(", ") || "none became one"})`);
@@ -684,6 +694,14 @@ async function main() {
   process.env.HUMAN_ID_KEY = "0".repeat(64);
   resetServerForTest();
   fac2.reset();
+  // Every request in this suite comes from one client, the one without a forwarded
+  // address, and every paid read asks the free question, so the free read throttle
+  // is emptied wherever a run of reads expects a free one.
+  const resetFreeReadThrottle = () => {
+    freeReadClientThrottle.reset();
+    freeReadSharedThrottle.reset();
+  };
+  resetFreeReadThrottle();
 
   // Two payers, two keys, both belonging to one person in the registry. That is
   // the whole of criterion two and it cannot be checked with one keypair.
@@ -767,6 +785,7 @@ async function main() {
     freePerWallet: shippedAtRoute.freePerWallet,
     freePerPerson: shippedAtRoute.freePerPerson,
   });
+  resetFreeReadThrottle();
   const newcomer = buildPayer({ AGENT_PRIVATE_KEY: `0x${"d4".repeat(32)}` });
   const settlesBefore = fac2.hits.settle;
   const newcomerFirst = await payingFetch(ROUTE_URL, newcomer, routeFetch2);
@@ -780,6 +799,101 @@ async function main() {
   check(firstReadStore.receipts.length === 1 && firstReadStore.receipts[0].payer.toLowerCase() === newcomer.address.toLowerCase(),
     "462c · leaving one receipt, for the read that was paid");
 
+  /*
+   * THE LOCAL PROOF, WITH A NONCE STORE, THROUGH THE ROUTE.
+   *
+   * Above, no nonce store is configured, so the free question is asked only after
+   * verification. Here it has one, as a deployment with a database does, and the
+   * route is held to three things: the windows are built before either allowance is
+   * asked, the free question is asked once a request, and a client past the
+   * throttle is never asked it, so nothing is written for it.
+   */
+  const spentNonces = new Map<string, string>();
+  setNonceStoreForTest({
+    take: async (nonce, signer) => (spentNonces.has(nonce) ? false : (spentNonces.set(nonce, signer), true)),
+    forgetOlderThan: async () => undefined,
+  });
+  const replayPayer = buildPayer({ AGENT_PRIVATE_KEY: `0x${"f7".repeat(32)}` });
+  const localRegistry = fakeRegistry({ [replayPayer.address]: HUMAN_A });
+  const localStore = fakeStore();
+  setCapForTest({
+    registry: localRegistry.read,
+    store: localStore,
+    verifications: null,
+    freePerWallet: shippedAtRoute.freePerWallet,
+    freePerPerson: shippedAtRoute.freePerPerson,
+  });
+  resetFreeReadThrottle();
+
+  const snapshotless = buildPayer({ AGENT_PRIVATE_KEY: `0x${"e5".repeat(32)}` });
+  process.env.WINDOWS_SNAPSHOT = "fixtures/no-such-snapshot.jsonl";
+  const noSnapshot = await payingFetch(ROUTE_URL, snapshotless, routeFetch2);
+  process.env.WINDOWS_SNAPSHOT = "fixtures/windows.synthetic.jsonl";
+  check(spentNonces.size === 1, `471 · the local proof put the question to its nonce store (negative control for the read, ${spentNonces.size})`);
+  check(noSnapshot.status === 503 && localStore.walletCounted === 0 && localStore.counted === 0,
+    `471a · and a snapshot that cannot be read costs neither allowance (${noSnapshot.status}, wallet ${localStore.walletCounted}, person ${localStore.counted})`);
+
+  // Each control below counts from just before its own read, so a mutation that
+  // breaks an earlier check is not read again here as a second failure.
+  const twice = buildPayer({ AGENT_PRIVATE_KEY: `0x${"f6".repeat(32)}` });
+  const walletBeforeTwice = localStore.walletCounted;
+  const noncesBeforeTwice = spentNonces.size;
+  const twiceFirst = await payingFetch(ROUTE_URL, twice, routeFetch2);
+  check(twiceFirst.status === 200 && localStore.walletCounted === walletBeforeTwice + 1 && spentNonces.size === noncesBeforeTwice + 1,
+    `472 · a wallet's first read is free through the local proof (negative control, ${twiceFirst.status}, ${localStore.walletCounted - walletBeforeTwice})`);
+  const lookupsBefore = localRegistry.hits;
+  const settlesBeforeTwice = fac2.hits.settle;
+  const twiceSecond = await payingFetch(ROUTE_URL, twice, routeFetch2);
+  check(twiceSecond.status === 200 && fac2.hits.settle === settlesBeforeTwice + 1 && localRegistry.hits === lookupsBefore + 1,
+    `472a · and its second read asks the free question once, then settles (${localRegistry.hits - lookupsBefore} lookups, ${fac2.hits.settle - settlesBeforeTwice} settled)`);
+
+  // The same header twice. The first is free on the wallet's own count and spends
+  // its nonce; the second must not reach the person's allowance through the
+  // verified branch, which is the replay the nonce store exists to refuse.
+  const presented = { header: null as string | null };
+  const keepingHeader: typeof fetch = async (input, init) => {
+    presented.header = new Headers(init?.headers).get("PAYMENT-SIGNATURE") ?? presented.header;
+    return routeFetch2(input, init);
+  };
+  const walletBeforeReplay = localStore.walletCounted;
+  const replayFirst = await payingFetch(ROUTE_URL, replayPayer, keepingHeader);
+  check(replayFirst.status === 200 && localStore.walletCounted === walletBeforeReplay + 1 && localStore.counted === 0 && presented.header !== null,
+    `472b · a registered wallet's first read is free on the wallet's count (negative control, ${replayFirst.status}, ${localStore.walletCounted - walletBeforeReplay}/${localStore.counted})`);
+  const settlesBeforeReplay = fac2.hits.settle;
+  const replayed = await GET(new Request(ROUTE_URL, { headers: { "PAYMENT-SIGNATURE": presented.header ?? "" } }));
+  check(replayed.status === 200 && localStore.counted === 0 && fac2.hits.settle === settlesBeforeReplay + 1,
+    `472c · the same header presented again is not handed the person's free read: it settles (${replayed.status}, person ${localStore.counted}, ${fac2.hits.settle - settlesBeforeReplay} settled)`);
+
+  const T_THROTTLE = new Date("2026-11-20T15:00:00Z");
+  resetFreeReadThrottle();
+  const oneClient = Array.from({ length: FREE_READ_ASKS_PER_CLIENT_PER_MINUTE + 1 }, () => freeReadAdmitted("client-a", T_THROTTLE));
+  check(oneClient.slice(0, -1).every(Boolean) && oneClient[oneClient.length - 1] === false,
+    `473 · one client is admitted ${FREE_READ_ASKS_PER_CLIENT_PER_MINUTE} free questions a minute and not one more (${oneClient.filter(Boolean).length})`);
+  check(freeReadAdmitted("client-b", T_THROTTLE), "473a · while another client still is (negative control)");
+  check(freeReadAdmitted("client-a", new Date(T_THROTTLE.getTime() + FREE_READ_WINDOW_MS)), "473b · and the first is admitted again a minute later");
+  resetFreeReadThrottle();
+  const everyClient = Array.from({ length: FREE_READ_ASKS_PER_MINUTE + 1 }, (_, i) => freeReadAdmitted(`client-${i}`, T_THROTTLE));
+  check(everyClient.slice(0, -1).every(Boolean) && everyClient[everyClient.length - 1] === false,
+    `473c · and every client together is admitted ${FREE_READ_ASKS_PER_MINUTE} a minute, per instance (${everyClient.filter(Boolean).length})`);
+
+  resetFreeReadThrottle();
+  const routeClient = clientKeyOf(new Request(ROUTE_URL));
+  for (let i = 0; i < FREE_READ_ASKS_PER_CLIENT_PER_MINUTE; i++) freeReadAdmitted(routeClient, new Date());
+  const throttledPayer = buildPayer({ AGENT_PRIVATE_KEY: `0x${"a8".repeat(32)}` });
+  const noncesBeforeThrottle = spentNonces.size;
+  const walletBeforeThrottle = localStore.walletCounted;
+  const settlesBeforeThrottle = fac2.hits.settle;
+  const throttledRead = await payingFetch(ROUTE_URL, throttledPayer, routeFetch2);
+  check(throttledRead.status === 200 && fac2.hits.settle === settlesBeforeThrottle + 1 && localStore.walletCounted === walletBeforeThrottle && spentNonces.size === noncesBeforeThrottle,
+    `474 · a client past the throttle is not asked the free question: its first read settles and nothing is written (${fac2.hits.settle - settlesBeforeThrottle} settled, wallet ${localStore.walletCounted - walletBeforeThrottle}, nonces ${spentNonces.size - noncesBeforeThrottle})`);
+  resetFreeReadThrottle();
+  const walletBeforeAgain = localStore.walletCounted;
+  const admittedAgain = await payingFetch(ROUTE_URL, buildPayer({ AGENT_PRIVATE_KEY: `0x${"a9".repeat(32)}` }), routeFetch2);
+  check(admittedAgain.status === 200 && localStore.walletCounted === walletBeforeAgain + 1,
+    `474a · while the same client with the throttle emptied has a first read free (negative control, ${localStore.walletCounted - walletBeforeAgain})`);
+
+  setNonceStoreForTest(undefined);
+  resetFreeReadThrottle();
   setCapForTest(null);
   await fac2.close();
   void seen2;
@@ -932,6 +1046,35 @@ async function main() {
   check(keptWallet.walletCounted === 2, "463b · the person's retention leaves the wallet's rows to the wallet's own");
   await keptWallet.forgetWalletReadsOlderThan(RETENTION_DAYS, today);
   check(keptWallet.walletCounted === 1, `463a · and the wallet's retention forgets the one past ${RETENTION_DAYS} days`);
+
+  /*
+   * AND THE OTHER WAY ROUND: THE PERSON'S SIDE FAILING COSTS THE PERSON'S SIDE.
+   *
+   * The wallet's read needs nothing from the person's side, so an enrollment table
+   * that throws, or a person's retention that throws, must leave a wallet's first
+   * read free. Both used to end the whole take, so a wallet with no funds was
+   * refused its first read over a table it never needed. Each fails the way a
+   * statement timeout does, with SQLSTATE 57014.
+   */
+  const timedOut = async (): Promise<never> => {
+    throw Object.assign(new Error("canceling statement due to statement timeout"), { code: "57014" });
+  };
+  const sideStore = fakeStore();
+  setCapForTest({
+    registry: fakeRegistry().read,
+    store: sideStore,
+    verifications: { ...fakeVerifications(), forgetExpired: timedOut },
+    freePerWallet: shippedCounts.freePerWallet,
+    freePerPerson: shippedCounts.freePerPerson,
+  });
+  const ALONE = "0x6666666666666666666666666666666666666661";
+  check((await take(ALONE)) === true && sideStore.walletCounted === 1,
+    `470 · an enrollment table that throws leaves a wallet's first read free (${sideStore.walletCounted})`);
+  check((await take(ALONE)) === false, "470b · and its second still settles (negative control)");
+  const retentionBroken = fakeStore();
+  shippedCap({ ...retentionBroken, forgetOlderThan: timedOut });
+  check((await take("0x6666666666666666666666666666666666666662")) === true && retentionBroken.walletCounted === 1,
+    `470a · and so does a person's retention that throws (${retentionBroken.walletCounted})`);
   setCapForTest(null);
 
   /*
@@ -953,11 +1096,34 @@ async function main() {
     `460b · the table holds a digest, a day and a count, and nothing else (${walletColumns.join(",") || "none"})`);
   check(/PRIMARY KEY \(wallet_digest, window_day\)/.test(walletDdl),
     "460c · keyed on the digest and the day, which is what the insert's ON CONFLICT lands on");
+  check(/CREATE INDEX IF NOT EXISTS \w+ ON wallet_usage \(window_day\)/.test(walletDdl),
+    "469 · and the day is indexed, so the retention every free read runs reads the expired rows and not the whole table");
+  /*
+   * THE WHOLE STATEMENT, NOT THREE OF ITS TOKENS.
+   *
+   * The fake counts in its own code, so it agrees with whatever the SQL says. The
+   * first version of this check matched the ON CONFLICT and the two limits and left
+   * unread the two tokens that hold the count: an insert writing 0 gave every wallet
+   * two first reads, and a person's increment turned into a subtraction made the
+   * allowance unlimited at any limit of two or more. Both mutations left the suite green, and
+   * both misbehaved that way on a scratch Postgres 16. So each take is compared
+   * whole, whitespace collapsed, against the text whose behaviour was measured there.
+   * What this sees is the text; what the text does on a database is that measurement
+   * and `npm run db:probe`, never this check.
+   */
   const pgSource = readFileSync("lib/human/postgres.ts", "utf8").replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
-  const walletTake = /tryTakeWalletRead:[\s\S]*?RETURNING used`/.exec(pgSource)?.[0] ?? "";
-  check(walletTake.length > 0, `460d · the wallet's take is found in the store (negative control for the read, ${walletTake.length})`);
-  check(/ON CONFLICT \(wallet_digest, window_day\) DO UPDATE/.test(walletTake) && /WHERE \$\{limit\}::int > 0/.test(walletTake) && /WHERE wallet_usage\.used < \$\{limit\}::int/.test(walletTake),
-    "460e · one statement naming that key, with the limit on the insert and on the update");
+  const statementOf = (method: string) =>
+    (new RegExp(method + ": async[\\s\\S]*?sql`([^`]*)`").exec(pgSource)?.[1] ?? "").replace(/\s+/g, " ").trim();
+  const walletStatement = statementOf("tryTakeWalletRead");
+  check(walletStatement.length > 0, `460d · the wallet's take is found in the store (negative control for the read, ${walletStatement.length})`);
+  check(walletStatement ===
+    "INSERT INTO wallet_usage (wallet_digest, window_day, used) SELECT ${walletDigest}, ${window}::date, 1 WHERE ${limit}::int > 0 ON CONFLICT (wallet_digest, window_day) DO UPDATE SET used = wallet_usage.used + 1 WHERE wallet_usage.used < ${limit}::int RETURNING used",
+    "460e · the wallet's take is the measured statement whole: it inserts 1, adds 1, and holds the limit on both arms, on that key");
+  const personStatement = statementOf("tryTakeFreeRead");
+  check(personStatement.length > 0, `468 · the person's take is found in the store (negative control for the read, ${personStatement.length})`);
+  check(personStatement ===
+    "INSERT INTO human_usage (identifier_digest, window_day, used) SELECT ${identifier}, ${window}::date, 1 WHERE ${limit}::int > 0 ON CONFLICT (identifier_digest, window_day) DO UPDATE SET used = human_usage.used + 1 WHERE human_usage.used < ${limit}::int RETURNING used",
+    "468a · and so is the person's, which no check read before");
   const personForget = /forgetOlderThan:[\s\S]*?\n    \},/.exec(pgSource)?.[0] ?? "";
   const walletForget = /forgetWalletReadsOlderThan:[\s\S]*?\n    \},/.exec(pgSource)?.[0] ?? "";
   check(personForget.includes("DELETE FROM human_usage") && walletForget.length > 0,

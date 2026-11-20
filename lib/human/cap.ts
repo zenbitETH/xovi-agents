@@ -168,39 +168,72 @@ export function authorizationFrom(paymentPayload: { payload?: unknown }): Author
  * lookup that threw or timed out, both allowances already spent, or a counter that
  * would not write. Distinguishing them would offer a decision nobody has to make,
  * and each of them means only that this read cannot be given away.
+ *
+ * Each side fails on its own account. The wallet's read needs nothing from the
+ * person's side, so it is taken first and in its own try, and nothing the person's
+ * side does afterwards (a registry that hangs, an enrollment table that throws, a
+ * retention that fails) can take back a read the wallet's counter already gave.
+ * The reverse holds in `takeWalletRead`: a wallet counter that does not answer
+ * costs only the wallet's read.
  */
 export async function takeFreeRead(payer: string, env: EnvLike = process.env, now: Date = new Date()): Promise<boolean> {
   const cap = capFrom(env);
   if (!cap.store) return false;
+  const day = utcDay(now);
+  let wallet: string;
   try {
-    const day = utcDay(now);
     // Never the raw address, as never the raw nullifier: the wallet's counter is
-    // keyed on a keyed derivation of it. A missing key throws here, before anything
-    // is asked or written, and lands in the catch below, which settles: no key, no
-    // allowance of either kind.
-    const wallet = deriveWallet(payer, env);
+    // keyed on a keyed derivation of it. A missing key, or a payer that is not a
+    // twenty byte address, throws here before anything is asked or written, and
+    // settles: no key, no allowance of either kind.
+    wallet = deriveWallet(payer, env);
+  } catch {
+    return false;
+  }
 
-    // Who stands behind the wallet is asked before either take, as it was before
-    // the wallet had a read of its own, because asking is also what deletes a lapsed
-    // enrollment: a wallet whose own read covers it every day must still be the
-    // request that forgets its row. The person's allowance is the configured number
-    // for either source: version 4 of World ID offers no credential below proof of
-    // human, so there is no lower tier to give fewer reads to.
-    const standing = await standingBehind(payer, cap, env, now);
+  // Each take is one call, because the comparison and the increment must not be
+  // separable. Asking how many are left and then taking one is two operations,
+  // and two requests at the limit minus one would both be told there was one
+  // left. The limit travels into the statement instead.
+  const walletGave = await takeWalletRead(cap.store, wallet, day, cap.freePerWallet, now);
 
-    // Retention runs before the takes rather than after them, and on the request
-    // path rather than on a schedule. Before, so a request that takes nothing still
-    // purges; on the request path, so the declared period does not depend on a cron
-    // somebody can switch off without anyone noticing.
-    await cap.store.forgetOlderThan(RETENTION_DAYS, now);
+  // The person's side runs whatever the wallet answered, because asking who stands
+  // behind a wallet is also what deletes a lapsed enrollment, and the person's
+  // retention is what keeps the declared period: a wallet whose own read covers it
+  // every day must still be the request that forgets its row. Only the person's
+  // take waits on the wallet's no.
+  const standing = await standingOrNull(payer, cap, env, now);
+  const personGave = await takePersonRead(cap.store, walletGave ? null : standing, day, cap.freePerPerson, now);
+  return walletGave || personGave;
+}
 
-    // Each take is one call, because the comparison and the increment must not be
-    // separable. Asking how many are left and then taking one is two operations,
-    // and two requests at the limit minus one would both be told there was one
-    // left. The limit travels into the statement instead.
-    if (await takeWalletRead(cap.store, wallet, day, cap.freePerWallet, now)) return true;
+/**
+ * Who stands behind the wallet, or null when nobody does or the question could not
+ * be answered. The person's allowance is the configured number for either source:
+ * version 4 of World ID offers no credential below proof of human, so there is no
+ * lower tier to give fewer reads to.
+ */
+async function standingOrNull(payer: string, cap: Cap, env: EnvLike, at: Date): Promise<StandingBehind | null> {
+  try {
+    return await standingBehind(payer, cap, env, at);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The person's retention, then the person's take when there is somebody to take
+ * for. One try for both, so a take never runs after a retention that failed: the
+ * period the notice declares is a precondition of writing a row. Retention runs
+ * before the take and on the request path rather than on a schedule, so a request
+ * that takes nothing still purges, and the declared period does not depend on a
+ * cron somebody can switch off without anyone noticing.
+ */
+async function takePersonRead(store: HumanStore, standing: StandingBehind | null, day: string, limit: number, now: Date): Promise<boolean> {
+  try {
+    await store.forgetOlderThan(RETENTION_DAYS, now);
     if (standing === null) return false;
-    return await cap.store.tryTakeFreeRead(standing.digest, day, cap.freePerPerson);
+    return await store.tryTakeFreeRead(standing.digest, day, limit);
   } catch {
     return false;
   }

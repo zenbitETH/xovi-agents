@@ -4,6 +4,7 @@ import { BOARD_SPECIES, SnapshotUnavailable, type BoardWindow, cellState, loadSn
 import { RETENTION_DAYS, authorizationFrom, recordSettlement, takeFreeRead } from "~~/lib/human/cap";
 import { now as clockNow } from "~~/lib/human/clock";
 import { nonceStoreFrom } from "~~/lib/human/nonces";
+import { clientKeyOf, freeReadAdmitted } from "~~/lib/human/throttle";
 import {
   decodePaymentHeader,
   freeReadRefusal,
@@ -24,6 +25,9 @@ const NO_STORE = { "Cache-Control": "private, no-store" } as const;
 function refuse(status: number, error: string, extra: Record<string, unknown> = {}) {
   return NextResponse.json({ error, ...extra }, { status, headers: NO_STORE });
 }
+
+/** The windows for one request, or the refusal that stands in for them. */
+type Served = { payload: Record<string, unknown>; error: null } | { payload: null; error: NextResponse };
 
 /**
  * Sell a look at where something moved.
@@ -107,19 +111,21 @@ export async function GET(request: Request) {
    *
    * In order, and each step is refused before the next is reached: the signature
    * recovers to the address the authorization names, the authorization is for this
-   * route's asset, recipient, price and validity window, its nonce has not already
-   * bought a free read, and only then is the allowance asked, keyed on the
-   * recovered signer and never on the body's `from`.
+   * route's asset, recipient, price and validity window, the free read throttle
+   * admits the client, its nonce has not already bought a free read, the windows
+   * can be built, and only then is the allowance asked, keyed on the recovered
+   * signer and never on the body's `from`.
    */
   /**
    * The windows this request is for, built once because two paths serve them.
    *
    * It sat between verification and settlement so that a failure in it could not
-   * be paid for, and it still does: the free path reaches it before anything is
-   * settled, and the settling path reaches it before `processSettlement`. Neither
-   * pays for a snapshot that could not be read.
+   * be paid for, and it still does: the free path reaches it before either
+   * allowance is asked, and the settling path reaches it before
+   * `processSettlement`. Neither pays, in money or in a free read, for a snapshot
+   * that could not be read.
    */
-  const servePayload = (): { payload: Record<string, unknown>; error: null } | { payload: null; error: NextResponse } => {
+  const buildPayload = (): Served => {
     try {
       // Already read and already gated where a cell was named, which is also the
       // answer to reading the snapshot twice on one request.
@@ -150,8 +156,27 @@ export async function GET(request: Request) {
       return { payload: null, error: refuse(503, "No hay instantánea de ventanas disponible", { detail: why }) };
     }
   };
+  let built: Served | undefined;
+  const servePayload = (): Served => (built ??= buildPayload());
 
   const now = clockNow();
+  /*
+   * The free question is asked at most once a request, and only for a client the
+   * free read throttle admits.
+   *
+   * Once: where the local proof put the question to its nonce store, the answer is
+   * in, whether the allowance said no or the nonce had already bought a free read.
+   * Asking again after verification would read the registry and both counters a
+   * second time to hear the same no, and for a header replayed after its free read
+   * it would hand the person's next free read to whoever holds the header, which is
+   * the replay the nonce store exists to refuse. Admitted: past the throttle the
+   * read goes the paid way, as it does on every other no. The throttle is asked
+   * lazily, so a request that never reaches the question spends nothing of it.
+   */
+  let freeAnswered = false;
+  let admitted: boolean | undefined;
+  const freeMayBeAsked = (): boolean => !freeAnswered && (admitted ??= freeReadAdmitted(clientKeyOf(request), now));
+
   const freeAuthorization = header === undefined ? null : signedAuthorizationFrom(decodePaymentHeader(header));
   if (freeAuthorization !== null) {
     const signer = await signerOf(freeAuthorization);
@@ -160,18 +185,23 @@ export async function GET(request: Request) {
     if (signer !== null && sameAddress(signer, freeAuthorization.from)) {
       const cfg = readConfig(process.env);
       const want = { payTo: cfg.payTo, network: cfg.network, value: ruledValue(cfg.price) };
-      if (freeReadRefusal(freeAuthorization, want, now) === null) {
-        const nonces = nonceStoreFrom();
-        // A free read settles nothing, so the token never burns this nonce and the
-        // same header stays presentable. Taking it here is what makes a free read
-        // cost something; without a store there is no free path at all, because an
-        // unspendable nonce is a replay nobody can refuse.
-        const first = nonces === null ? false : await nonces.take(freeAuthorization.nonce, signer, now).catch(() => false);
-        if (first && (await takeFreeRead(signer, process.env, now))) {
+      // A free read settles nothing, so the token never burns this nonce and the
+      // same header stays presentable. Taking it here is what makes a free read
+      // cost something; without a store there is no free path here at all, because
+      // an unspendable nonce is a replay nobody can refuse.
+      const nonces = nonceStoreFrom();
+      if (freeReadRefusal(freeAuthorization, want, now) === null && nonces !== null && freeMayBeAsked()) {
+        freeAnswered = true;
+        const first = await nonces.take(freeAuthorization.nonce, signer, now).catch(() => false);
+        if (first) {
+          // Built before the allowance is asked, as on the verified path, so a
+          // snapshot that cannot be read costs neither allowance.
           const free = servePayload();
           if (free.error !== null) return free.error;
-          void nonces?.forgetOlderThan(RETENTION_DAYS, now).catch(() => undefined);
-          return NextResponse.json(free.payload, { headers: NO_STORE });
+          if (await takeFreeRead(signer, process.env, now)) {
+            void nonces.forgetOlderThan(RETENTION_DAYS, now).catch(() => undefined);
+            return NextResponse.json(free.payload, { headers: NO_STORE });
+          }
         }
       }
     }
@@ -228,8 +258,11 @@ export async function GET(request: Request) {
   //
   // A free read is served through the same branch as a read nothing was owed for,
   // because that is what it is. The authorization is left alone and expires.
+  //
+  // Not asked again where the local proof already asked it on this request, and
+  // not asked of a client the throttle has stopped admitting (see `freeMayBeAsked`).
   const authorization = authorizationFrom(result.paymentPayload);
-  if (authorization && (await takeFreeRead(authorization.from))) {
+  if (authorization && freeMayBeAsked() && (await takeFreeRead(authorization.from))) {
     return NextResponse.json(payload, { headers: NO_STORE });
   }
 
