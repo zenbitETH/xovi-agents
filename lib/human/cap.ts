@@ -198,7 +198,7 @@ export async function takeFreeRead(payer: string, env: EnvLike = process.env, no
     // separable. Asking how many are left and then taking one is two operations,
     // and two requests at the limit minus one would both be told there was one
     // left. The limit travels into the statement instead.
-    if (await takeWalletRead(cap.store, wallet, day, cap.freePerWallet)) return true;
+    if (await takeWalletRead(cap.store, wallet, day, cap.freePerWallet, now)) return true;
     if (standing === null) return false;
     return await cap.store.tryTakeFreeRead(standing.digest, day, cap.freePerPerson);
   } catch {
@@ -215,9 +215,15 @@ export async function takeFreeRead(payer: string, env: EnvLike = process.env, no
  * world where nobody had any allowance left; so it costs the wallet's read and is
  * said once per request, by its error code alone, since a message may carry the
  * statement's values and the digest is not written to a log.
+ *
+ * The wallet's retention runs in here, before its take, and not beside the
+ * person's: with the table missing, the first statement to name it is the one that
+ * fails, and if that were the retention outside this function the person's
+ * allowance would be lost on the wallet's account after all.
  */
-async function takeWalletRead(store: HumanStore, wallet: string, day: string, limit: number): Promise<boolean> {
+async function takeWalletRead(store: HumanStore, wallet: string, day: string, limit: number, now: Date): Promise<boolean> {
   try {
+    await store.forgetWalletReadsOlderThan(RETENTION_DAYS, now);
     return await store.tryTakeWalletRead(wallet, day, limit);
   } catch (err) {
     const code = typeof err === "object" && err !== null && "code" in err && typeof err.code === "string" ? err.code : "no code";

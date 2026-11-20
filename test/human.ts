@@ -92,15 +92,15 @@ export function fakeStore(): FakeStore {
     counter.set(k, used + 1);
     return true;
   };
+  const forget = (counter: Map<string, number>, days: number, now: Date) => {
+    const cutoff = new Date(now.getTime() - days * 86_400_000).toISOString().slice(0, 10);
+    for (const k of [...counter.keys()]) if (k.split(":")[1] < cutoff) counter.delete(k);
+  };
   return {
     tryTakeFreeRead: async (identifier, window, limit) => take(usage, identifier, window, limit),
     tryTakeWalletRead: async (walletDigest, window, limit) => take(walletUsage, walletDigest, window, limit),
-    forgetOlderThan: async (days, now) => {
-      const cutoff = new Date(now.getTime() - days * 86_400_000).toISOString().slice(0, 10);
-      for (const counter of [usage, walletUsage]) {
-        for (const k of [...counter.keys()]) if (k.split(":")[1] < cutoff) counter.delete(k);
-      }
-    },
+    forgetOlderThan: async (days, now) => forget(usage, days, now),
+    forgetWalletReadsOlderThan: async (days, now) => forget(walletUsage, days, now),
     recordReceipt: async receipt => {
       const clash = receipts.some(r => r.nonce === receipt.nonce || r.transactionHash === receipt.transactionHash);
       if (clash) return false;

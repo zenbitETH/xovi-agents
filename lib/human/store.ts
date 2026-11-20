@@ -116,16 +116,24 @@ export type HumanStore = {
   tryTakeWalletRead(walletDigest: string, window: string, limit: number): Promise<boolean>;
 
   /**
-   * Delete usage rows older than the retention period, the person's and the
-   * wallet's.
+   * Delete the person's usage rows older than the retention period.
    *
    * On the write path rather than on a schedule, because a schedule is a thing that
    * can be switched off without anybody noticing and this one is a declared period
-   * in a privacy notice. A row is per person or per wallet per day and is useless
-   * the moment its day has passed, so the period is an outer bound rather than a
-   * need.
+   * in a privacy notice. A row is per person per day and is useless the moment its
+   * day has passed, so the period is an outer bound rather than a need.
    */
   forgetOlderThan(days: number, now: Date): Promise<void>;
+
+  /**
+   * The same, for the wallet's rows, and a method of its own rather than a second
+   * statement in the one above. A statement that names a table fails when the table
+   * is missing, so a deployment whose code is ahead of its schema would have failed
+   * the person's retention, and with it every free read, on the wallet's account.
+   * Apart, the wallet's retention fails where the wallet's take does, and costs
+   * what that costs: the wallet's read.
+   */
+  forgetWalletReadsOlderThan(days: number, now: Date): Promise<void>;
   /**
    * Records a settlement, once. Returns false when the receipt was already there,
    * which is what makes a replay observable rather than merely harmless.

@@ -54,14 +54,20 @@ export function postgresStore(connectionString: string): HumanStore {
     },
 
     /**
-     * Forget usage rows past the declared period, in both tables. Two statements
-     * per request and no scheduler, so the retention is a property of the code path
-     * rather than of infrastructure somebody has to remember to set up. They are not
-     * one guarantee and need not be one statement: a failure between them leaves a
-     * row for the next request to delete, and the read settles.
+     * Forget usage rows past the declared period. One extra statement per request
+     * and no scheduler, so the retention is a property of the code path rather than
+     * of infrastructure somebody has to remember to set up.
      */
     forgetOlderThan: async (days: number) => {
       await sql`DELETE FROM human_usage WHERE window_day < current_date - ${days}::int`;
+    },
+
+    /**
+     * The wallet's rows, under the same period, in a statement of its own and
+     * never in the one above: with the table missing this one fails, and it must
+     * not take the person's retention, and so the person's allowance, with it.
+     */
+    forgetWalletReadsOlderThan: async (days: number) => {
       await sql`DELETE FROM wallet_usage WHERE window_day < current_date - ${days}::int`;
     },
 

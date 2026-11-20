@@ -890,12 +890,20 @@ async function main() {
    * the wallet's does not. The person's allowance must still be reached, and the
    * failure must be heard, by its code and never by a value that would carry the
    * digest into a log.
+   *
+   * The fake fails where Postgres fails: on every statement that names the missing
+   * table, the wallet's retention as well as its take, with SQLSTATE 42P01, which is
+   * what a scratch Postgres 16 answered to both. A fake that failed only on the take
+   * passed these checks while the retention, then a second statement in the
+   * person's method, failed every free read in a real deployment.
    */
+  const missingWalletTable = async (): Promise<never> => {
+    throw Object.assign(new Error(`relation "wallet_usage" does not exist ${"9".repeat(64)}`), { code: "42P01" });
+  };
   const brokenWallet: HumanStore = {
     ...fakeStore(),
-    tryTakeWalletRead: async () => {
-      throw Object.assign(new Error(`relation "wallet_usage" does not exist ${"9".repeat(64)}`), { code: "42P01" });
-    },
+    tryTakeWalletRead: missingWalletTable,
+    forgetWalletReadsOlderThan: missingWalletTable,
   };
   shippedCap(brokenWallet);
   const errorsHeard: string[] = [];
@@ -921,7 +929,9 @@ async function main() {
   await keptWallet.tryTakeWalletRead("w", "2026-07-01", 5);
   check(keptWallet.walletCounted === 2, "463 · two days of a wallet's usage exist (negative control)");
   await keptWallet.forgetOlderThan(RETENTION_DAYS, today);
-  check(keptWallet.walletCounted === 1, `463a · and the one past ${RETENTION_DAYS} days is forgotten with the person's rows`);
+  check(keptWallet.walletCounted === 2, "463b · the person's retention leaves the wallet's rows to the wallet's own");
+  await keptWallet.forgetWalletReadsOlderThan(RETENTION_DAYS, today);
+  check(keptWallet.walletCounted === 1, `463a · and the wallet's retention forgets the one past ${RETENTION_DAYS} days`);
   setCapForTest(null);
 
   /*
@@ -948,8 +958,18 @@ async function main() {
   check(walletTake.length > 0, `460d · the wallet's take is found in the store (negative control for the read, ${walletTake.length})`);
   check(/ON CONFLICT \(wallet_digest, window_day\) DO UPDATE/.test(walletTake) && /WHERE \$\{limit\}::int > 0/.test(walletTake) && /WHERE wallet_usage\.used < \$\{limit\}::int/.test(walletTake),
     "460e · one statement naming that key, with the limit on the insert and on the update");
-  check(/DELETE FROM wallet_usage WHERE window_day < current_date - \$\{days\}::int/.test(pgSource),
-    "460f · and the retention deletes the wallet's rows past the period, as it does the person's");
+  const personForget = /forgetOlderThan:[\s\S]*?\n    \},/.exec(pgSource)?.[0] ?? "";
+  const walletForget = /forgetWalletReadsOlderThan:[\s\S]*?\n    \},/.exec(pgSource)?.[0] ?? "";
+  check(personForget.includes("DELETE FROM human_usage") && walletForget.length > 0,
+    `467 · both retentions are found in the store (negative control for the read, ${personForget.length}/${walletForget.length})`);
+  check(/DELETE FROM wallet_usage WHERE window_day < current_date - \$\{days\}::int/.test(walletForget),
+    "460f · and the wallet's retention deletes its rows past the period, as the person's does");
+  check(!/wallet_usage/.test(personForget),
+    "467a · in a statement of its own, so a missing wallet table cannot fail the person's retention");
+  const capSource = readFileSync("lib/human/cap.ts", "utf8").replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
+  const walletPath = /async function takeWalletRead[\s\S]*?\n\}/.exec(capSource)?.[0] ?? "";
+  check(walletPath.length > 0 && (capSource.match(/forgetWalletReadsOlderThan/g) ?? []).length === 1 && /try \{\s*await store\.forgetWalletReadsOlderThan/.test(walletPath),
+    `467b · and it runs inside the wallet's own try, the one place it is called (${(capSource.match(/forgetWalletReadsOlderThan/g) ?? []).length})`);
 
   /*
    * The spend ceiling must not refuse the ruled price.
