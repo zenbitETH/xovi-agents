@@ -34,12 +34,13 @@ async function main() {
   console.log(`  status     ${result.status}`);
   console.log(`  payment    ${result.paymentStatus}`);
   if (!result.settlement) {
-    // The likeliest cause once the cap exists is not a fault. A registered human
-    // with allowance left is served free, so this probe asks for the one thing the
-    // cap is built to prevent, and saying so here is cheaper than rediscovering it.
+    // The likeliest cause once the cap exists is not a fault. Every wallet's first
+    // read of the day is free, and a registered human with allowance left is served
+    // free after it, so this probe asks for the one thing the cap is built to give
+    // away, and saying so here is cheaper than rediscovering it.
     if (result.status === 200) {
       throw new Error(
-        "200 without settlement: the payer is a registered human with allowance left. Produce the explorer evidence with HUMAN_FREE_READS_PER_DAY=0 on the endpoint, or from a payer the registry does not know",
+        "200 without settlement: every wallet's first read of the UTC day is free, and a registered human has an allowance past it. Run the probe again from a payer the registry does not know, or set HUMAN_FREE_READS_PER_DAY=0 on the endpoint and run it again from a registered one",
       );
     }
     throw new Error(`nothing settled: ${JSON.stringify(result.body)}`);
