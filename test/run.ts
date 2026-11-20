@@ -650,8 +650,17 @@ async function main() {
   check(freeReadsPerPerson({ HUMAN_FREE_READS_PER_DAY: "3" }) === 3 && freeReadsPerPerson({ HUMAN_FREE_READS_PER_DAY: "0" }) === 0,
     "102a · and it can be set, to zero as well, which switches off the person's allowance and leaves each wallet's first read free");
   const notCounts = ["banana", "-1", "1.5", "1e1", "0x10", "1000000"];
-  const tookOne = notCounts.filter(v => freeReadsPerPerson({ HUMAN_FREE_READS_PER_DAY: v }) !== FREE_READS_PER_PERSON);
+  // The first unreadable value this process reads, so the once is this call's.
+  const unreadable = await capturingWarn(async () => [
+    freeReadsPerPerson({ HUMAN_FREE_READS_PER_DAY: "off" }),
+    ...notCounts.map(v => freeReadsPerPerson({ HUMAN_FREE_READS_PER_DAY: v })),
+  ]);
+  const tookOne = notCounts.filter((v, i) => unreadable.value[i + 1] !== FREE_READS_PER_PERSON);
   check(tookOne.length === 0, `103 · a value that is not a plain count falls back rather than becoming one (${tookOne.join(", ") || "none became one"})`);
+  check(unreadable.value[0] === FREE_READS_PER_PERSON && unreadable.warned.length === 1,
+    `103a · and says so once a process, not once a read (${unreadable.value[0]}; ${unreadable.warned.length} warned)`);
+  check(unreadable.warned.every(l => l.includes("HUMAN_FREE_READS_PER_DAY") && l.includes("length 3") && !/\boff\b/.test(l)),
+    `103b · naming the variable and the value's length, never the value (${unreadable.warned[0] ?? "nothing heard"})`);
   /*
    * EMPTY IS UNSET, AND THE EXAMPLE FILE IS WHAT PROVES IT MATTERS.
    *
@@ -798,6 +807,45 @@ async function main() {
     `462b · and its second read settles, which is the rail (${fac2.hits.settle - settlesBefore} settled)`);
   check(firstReadStore.receipts.length === 1 && firstReadStore.receipts[0].payer.toLowerCase() === newcomer.address.toLowerCase(),
     "462c · leaving one receipt, for the read that was paid");
+
+  /*
+   * PAST THE WALLET'S READ, THE PERSON'S SIDE FAILING SETTLES AND NEVER GIVES.
+   *
+   * A registered wallet spends its own first read, then asks for a second. With the
+   * person's store healthy the person's allowance covers it; with the person's take
+   * or the person's retention throwing (a statement timeout, SQLSTATE 57014) the
+   * read settles, and nothing is counted against the person. A catch in the person's
+   * side that answered yes would hand out a free read on every failure of the store.
+   */
+  const personTimedOut = async (): Promise<never> => {
+    throw Object.assign(new Error("canceling statement due to statement timeout"), { code: "57014" });
+  };
+  const secondReadOfARegisteredWallet = async (key: string, broken: Partial<HumanStore>) => {
+    const payer = buildPayer({ AGENT_PRIVATE_KEY: `0x${key.repeat(32)}` });
+    const base = fakeStore();
+    setCapForTest({
+      registry: fakeRegistry({ [payer.address]: HUMAN_A }).read,
+      store: { ...base, ...broken },
+      verifications: null,
+      freePerWallet: shippedAtRoute.freePerWallet,
+      freePerPerson: shippedAtRoute.freePerPerson,
+    });
+    resetFreeReadThrottle();
+    const settledAtStart = fac2.hits.settle;
+    const own = await payingFetch(ROUTE_URL, payer, routeFetch2);
+    const ownFree = own.status === 200 && fac2.hits.settle === settledAtStart && base.walletCounted === 1;
+    const second = await payingFetch(ROUTE_URL, payer, routeFetch2);
+    return { ownFree, status: second.status, settled: fac2.hits.settle - settledAtStart, person: base.counted };
+  };
+  const healthy = await secondReadOfARegisteredWallet("17", {});
+  check(healthy.ownFree && healthy.status === 200 && healthy.settled === 0 && healthy.person === 1,
+    `475 · a registered wallet's second read is the person's, with the store healthy (negative control, ${healthy.settled} settled, ${healthy.person} counted)`);
+  const takeThrows = await secondReadOfARegisteredWallet("18", { tryTakeFreeRead: personTimedOut });
+  check(takeThrows.ownFree && takeThrows.status === 200 && takeThrows.settled === 1 && takeThrows.person === 0,
+    `475a · a person's counter that throws settles that read and gives the person nothing (${takeThrows.settled} settled, ${takeThrows.person} counted)`);
+  const retentionThrows = await secondReadOfARegisteredWallet("19", { forgetOlderThan: personTimedOut });
+  check(retentionThrows.ownFree && retentionThrows.status === 200 && retentionThrows.settled === 1 && retentionThrows.person === 0,
+    `475b · and so does a person's retention that throws (${retentionThrows.settled} settled, ${retentionThrows.person} counted)`);
 
   /*
    * THE LOCAL PROOF, WITH A NONCE STORE, THROUGH THE ROUTE.

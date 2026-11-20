@@ -176,11 +176,21 @@ export const FREE_READS_PER_PERSON = 1;
  * number rather than becoming one. Six digits is far above any allowance anybody
  * would set and far below the database integer the limit is cast to, so a typo can
  * neither hand out a fortune nor reach the statement as a value it cannot hold.
+ *
+ * A fallback nobody hears about is a setting somebody believes is in force, so a
+ * value that was written and could not be read says so, once a process, by its
+ * length alone: a log is no place to start copying configuration values into.
  */
 export function freeReadsPerPerson(env: Record<string, string | undefined> = process.env): number {
   const raw = (env.HUMAN_FREE_READS_PER_DAY ?? "").trim();
-  return /^\d{1,6}$/.test(raw) ? Number(raw) : FREE_READS_PER_PERSON;
+  if (/^\d{1,6}$/.test(raw)) return Number(raw);
+  if (raw !== "" && !unreadableCountWarned) {
+    unreadableCountWarned = true;
+    console.warn(`HUMAN_FREE_READS_PER_DAY holds a value of length ${raw.length} that is not a plain count, so a person gets the ruled ${FREE_READS_PER_PERSON} a day`);
+  }
+  return FREE_READS_PER_PERSON;
 }
+let unreadableCountWarned = false;
 
 /**
  * The store, or null when none is configured.
