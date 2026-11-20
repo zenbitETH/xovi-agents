@@ -125,9 +125,29 @@ export function utcDay(now: Date): string {
   return now.toISOString().slice(0, 10);
 }
 
-export function freeReadsPerDay(env: Record<string, string | undefined> = process.env): number {
-  const raw = Number(env.HUMAN_FREE_READS_PER_DAY);
-  return Number.isInteger(raw) && raw >= 0 ? raw : 20;
+/**
+ * Free reads a day per person, as ruled, and the one place the number is written.
+ * `HUMAN_FREE_READS_PER_DAY` overrides it; this is what an unset or empty one means.
+ */
+export const FREE_READS_PER_PERSON = 1;
+
+/**
+ * The person's allowance, read from the environment.
+ *
+ * Empty is unset. It used to be read through `Number`, which turns an empty string
+ * into zero, so the empty assignment `.env.example` carries switched the allowance
+ * off for anyone who copied the file, while every other empty variable in it means
+ * its default. Zero is still a count and still the switch it was, but it has to be
+ * written as `0`.
+ *
+ * Anything that is not a plain count of up to six digits falls back to the ruled
+ * number rather than becoming one. Six digits is far above any allowance anybody
+ * would set and far below the database integer the limit is cast to, so a typo can
+ * neither hand out a fortune nor reach the statement as a value it cannot hold.
+ */
+export function freeReadsPerPerson(env: Record<string, string | undefined> = process.env): number {
+  const raw = (env.HUMAN_FREE_READS_PER_DAY ?? "").trim();
+  return /^\d{1,6}$/.test(raw) ? Number(raw) : FREE_READS_PER_PERSON;
 }
 
 /**

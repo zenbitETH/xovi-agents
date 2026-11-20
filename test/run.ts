@@ -17,7 +17,7 @@ import { loadLedger, unrefused } from "../lib/agent/ledger";
 import { ATTEMPTS, buildPayer, payingFetch } from "../lib/agent/pay";
 import { PROPOSAL_KEYS, UnproposableWindow, propose, toProposal } from "../lib/agent/propose";
 import { humanBehind } from "../lib/human/registry";
-import { FABRICATED_TX, FabricatedReceipt, assertNotFabricated, freeReadsPerDay, utcDay } from "../lib/human/store";
+import { FABRICATED_TX, FREE_READS_PER_PERSON, FabricatedReceipt, assertNotFabricated, freeReadsPerPerson, utcDay } from "../lib/human/store";
 import { applyEmbargo, dropsForEmbargo, embargoedAliases } from "../lib/windows/embargo";
 import { SnapshotUnavailable, loadSnapshot } from "../lib/windows/snapshot";
 import { windowProblems } from "../lib/windows/types";
@@ -635,10 +635,33 @@ async function main() {
 
   check(utcDay(new Date("2026-09-07T23:59:59Z")) === "2026-09-07" && utcDay(new Date("2026-09-08T00:00:01Z")) === "2026-09-08",
     "101 · the window turns over at UTC midnight, not at whoever is watching");
-  check(freeReadsPerDay({}) === 20 && freeReadsPerDay({ HUMAN_FREE_READS_PER_DAY: "3" }) === 3,
-    "102 · the free count has a default and can be turned down for a demo");
-  check(freeReadsPerDay({ HUMAN_FREE_READS_PER_DAY: "banana" }) === 20 && freeReadsPerDay({ HUMAN_FREE_READS_PER_DAY: "-1" }) === 20,
-    "103 · and a value that is not a count falls back rather than becoming one");
+  check(FREE_READS_PER_PERSON === 1 && freeReadsPerPerson({}) === FREE_READS_PER_PERSON,
+    `102 · unset, a person's free count is the ruled one a day (${freeReadsPerPerson({})})`);
+  check(freeReadsPerPerson({ HUMAN_FREE_READS_PER_DAY: "3" }) === 3 && freeReadsPerPerson({ HUMAN_FREE_READS_PER_DAY: "0" }) === 0,
+    "102a · and it can be set, to zero as well, which is the switch the paid demonstration uses");
+  const notCounts = ["banana", "-1", "1.5", "1e1", "0x10", "1000000"];
+  const tookOne = notCounts.filter(v => freeReadsPerPerson({ HUMAN_FREE_READS_PER_DAY: v }) !== FREE_READS_PER_PERSON);
+  check(tookOne.length === 0, `103 · a value that is not a plain count falls back rather than becoming one (${tookOne.join(", ") || "none became one"})`);
+  /*
+   * EMPTY IS UNSET, AND THE EXAMPLE FILE IS WHAT PROVES IT MATTERS.
+   *
+   * `Number("")` is zero, and `.env.example` assigns this variable an empty value,
+   * so a deployment copied from it gave every verified person nothing while the
+   * file's own prose promised a default. Driven with the exact line the file
+   * carries, read the way the reader reads it, so the check breaks if either side
+   * moves.
+   */
+  check(freeReadsPerPerson({ HUMAN_FREE_READS_PER_DAY: "" }) === FREE_READS_PER_PERSON,
+    `450 · an empty value is unset, not zero (${freeReadsPerPerson({ HUMAN_FREE_READS_PER_DAY: "" })})`);
+  check(freeReadsPerPerson({ HUMAN_FREE_READS_PER_DAY: " 3\n" }) === 3,
+    "450a · and a count with the whitespace a pasted variable carries is still that count");
+  const exampleLines = readFileSync(join(process.cwd(), ".env.example"), "utf8").match(/^HUMAN_FREE_READS_PER_DAY=(.*)$/gm) ?? [];
+  check(exampleLines.length === 1, `450b · the example file assigns the variable exactly once (negative control for the read, ${exampleLines.length})`);
+  const exampleValue = exampleLines[0]?.slice("HUMAN_FREE_READS_PER_DAY=".length);
+  check(exampleValue !== undefined && freeReadsPerPerson({ HUMAN_FREE_READS_PER_DAY: exampleValue }) === FREE_READS_PER_PERSON,
+    `450c · and a deployment copied from it gets the ruled count (${exampleValue === undefined ? "no line" : freeReadsPerPerson({ HUMAN_FREE_READS_PER_DAY: exampleValue })})`);
+  check(exampleValue !== undefined && Number(exampleValue) === 0,
+    `450d · where reading it through Number gave zero, which is the bug (negative control, ${exampleValue === undefined ? "no line" : Number(exampleValue)})`);
 
 
   console.log("\n  one human, one cap, through the route\n");

@@ -10,7 +10,7 @@ Nothing. A limit tied to an address is defeated by generating addresses, and gen
 
 A registered person's agents get a number of free reads per day. Past that number, and for anyone the registry does not know, every read settles exactly as it does today. So the cap is an allowance laid on top of a rail that already works, and the fallback is not a branch somebody has to remember to write: it is the behaviour that existed before this document. A free read returns the same response as the no-payment-required arm, because that is what it is: served, with nothing owed and nothing settled.
 
-The knobs are `HUMAN_FREE_READS_PER_DAY`, default 20, counted per UTC day, and the registry's address and rpc in `AGENTBOOK_ADDRESS` and `AGENTBOOK_RPC_URL`. The demo sets the free count to 3, so exhausting one agent's share and watching the second settle takes about a minute on camera.
+The knobs are `HUMAN_FREE_READS_PER_DAY`, counted per UTC day, and the registry's address and rpc in `AGENTBOOK_ADDRESS` and `AGENTBOOK_RPC_URL`. The demo sets the free count to 3, so exhausting one agent's share and watching the second settle takes about a minute on camera. **Changed 2026-11-20:** the default was twenty, a number chosen so a demonstration reads clearly, and it is now the ruled one a day, `FREE_READS_PER_PERSON` in `lib/human/store.ts`, the only place it is written. An empty value now means unset; it used to mean zero, because the reader went through `Number`, and `.env.example` carries the variable empty.
 
 ## The order in the route, and no other
 

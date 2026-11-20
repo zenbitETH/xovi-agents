@@ -1,7 +1,7 @@
 import type { EnvLike } from "../agent/pay";
 import { deriveIdentifier } from "./derive";
 import { type HumanRegistry, UNREGISTERED, humanBehind, registryFrom } from "./registry";
-import { FabricatedReceipt, type HumanStore, type Receipt, assertNotFabricated, freeReadsPerDay, storeFrom, utcDay } from "./store";
+import { FabricatedReceipt, type HumanStore, type Receipt, assertNotFabricated, freeReadsPerPerson, storeFrom, utcDay } from "./store";
 import { type Standing, type VerificationStore, verificationStoreFrom } from "./verifications";
 
 /**
@@ -39,7 +39,7 @@ export function setCapForTest(cap: Cap | null): void {
 
 export function capFrom(env: EnvLike = process.env): Cap {
   if (override) return override;
-  return { registry: registryFrom(env), store: storeFrom(env), verifications: verificationStoreFrom(env), freePerDay: freeReadsPerDay(env) };
+  return { registry: registryFrom(env), store: storeFrom(env), verifications: verificationStoreFrom(env), freePerDay: freeReadsPerPerson(env) };
 }
 
 /**
