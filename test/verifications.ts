@@ -27,7 +27,7 @@ export async function verificationChecks(check: Check) {
   const table = fakeVerifications();
   const usage = fakeStore();
   const registry = fakeRegistry({ [RECORDING]: HUMAN_A });
-  const cap = { registry: registry.read, store: usage, verifications: table, freePerDay: 2 };
+  const cap = { registry: registry.read, store: usage, verifications: table, freePerWallet: 0, freePerPerson: 2 };
   const { setCapForTest } = await import("../lib/human/cap");
   setCapForTest(cap);
 
@@ -75,7 +75,7 @@ export async function verificationChecks(check: Check) {
   const recorded = [await takeFreeRead(RECORDING, ENV, T0), await takeFreeRead(RECORDING, ENV, T0), await takeFreeRead(RECORDING, ENV, T0)];
   check(recorded.join(",") === "true,true,false" && table.calls.standingOf === 0,
     `345 · the recording wallet takes its two reads from AgentBook and the table is never consulted (${recorded.join(",")}, ${table.calls.standingOf} table reads)`);
-  check((await registrationOf(RECORDING, { registry: registry.read, store: usage, verifications: null, freePerDay: 2 }, T0)).source === "agentbook",
+  check((await registrationOf(RECORDING, { registry: registry.read, store: usage, verifications: null, freePerWallet: 0, freePerPerson: 2 }, T0)).source === "agentbook",
     "345a · and with no table at all it is still registered by AgentBook");
 
 
