@@ -49,6 +49,12 @@
     "typescript": "5.7.2"
   },
   "overrides": {
+    "ethers": {
+      "ws": "^8.23.0"
+    },
+    "gluegun": {
+      "cross-spawn": "^7.1.1"
+    },
     "postcss": "^8.5.23",
     "sharp": "^0.35.5"
   }
