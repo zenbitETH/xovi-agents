@@ -33,10 +33,10 @@
     "@x402/core": "2.25.0",
     "@x402/evm": "2.25.0",
     "@x402/mcp": "2.25.0",
-    "next": "15.5.28",
+    "next": "15.5.29",
     "react": "19.1.1",
     "react-dom": "19.1.1",
-    "viem": "2.56.3",
+    "viem": "2.58.10",
     "zod": "3.25.76"
   },
   "devDependencies": {
@@ -49,6 +49,13 @@
     "typescript": "5.7.2"
   },
   "overrides": {
+    "ethers": {
+      "ws": "^8.23.0"
+    },
+    "gluegun": {
+      "cross-spawn": "^7.1.1"
+    },
+    "postcss": "^8.5.23",
     "sharp": "^0.35.5"
   }
 }
