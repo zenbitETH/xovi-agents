@@ -35,6 +35,25 @@ export function deriveIdentifier(identifier: bigint, env: EnvLike = process.env)
   return createHmac("sha256", (env.HUMAN_ID_KEY ?? "").trim()).update(identifier.toString()).digest("hex");
 }
 
+/**
+ * What the wallet counter stores in place of the address.
+ *
+ * Under the same key as the person's digest and over a separate input: the
+ * person's derivation is over a decimal identifier and this one is over `wallet:`
+ * and the address, so neither can produce a value the other produces. Lowercased,
+ * because one wallet arrives in two spellings, the checksummed one a client signs
+ * with and the lowercase one a database hands back, and two spellings must be one
+ * row. Anything that is not a twenty byte address is refused rather than digested,
+ * so a malformed payer cannot open a counter of its own.
+ */
+export function deriveWallet(address: string, env: EnvLike = process.env): string {
+  if (!derivationKeyPresent(env)) {
+    throw new NoDerivationKey("HUMAN_ID_KEY is missing or shorter than 32 characters");
+  }
+  if (!/^0x[0-9a-fA-F]{40}$/.test(address)) throw new TypeError("not a twenty byte address");
+  return createHmac("sha256", (env.HUMAN_ID_KEY ?? "").trim()).update(`wallet:${address.toLowerCase()}`).digest("hex");
+}
+
 /** Exported so a check can assert the derivation is stable and key dependent
  *  without either value appearing in a comparison that leaks by timing. */
 export function sameDigest(a: string, b: string): boolean {

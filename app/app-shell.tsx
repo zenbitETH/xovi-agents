@@ -144,7 +144,7 @@ export type Line = {
  * out is still an answer and pretending otherwise is worse than saying so.
  */
 export const NEXT_STEP: Record<string, string> = {
-  insufficient_funds: "Fund this wallet with USDC on Base Sepolia, or verify with World ID for the free reads of the day.",
+  insufficient_funds: "Fund this wallet with USDC on Base Sepolia, or verify with World ID for free reads past the first of the day.",
   "no-credential": "Verify with World ID. A credential is minted for a wallet somebody stands behind, and a proposal is made under it.",
   unconfigured: "Nothing here changes this: the deployment holds no ingest route to propose to.",
   duplicate: "Nothing changes this one: the window is already a clip. Another cell has other windows.",
@@ -1172,10 +1172,11 @@ function Proposals({ submitter }: { submitter: string | null }) {
  * required, and the chain is guarded where it is used, at the signature and on the
  * chip, rather than by a card that asks somebody to read it.
  *
- * A person who declines World ID may go on: they pay for every read, earn no
- * allowance and get no name, and their run stops before proposing, because a
- * credential is minted only for a wallet somebody stands behind. That is a worse
- * deal and an honest one, and it is theirs to take.
+ * A person who declines World ID may go on: past the first read of the day, which
+ * every wallet has, they pay for every read, earn no allowance and get no name,
+ * and their run stops before proposing, because a credential is minted only for a
+ * wallet somebody stands behind. That is a worse deal and an honest one, and it is
+ * theirs to take.
  */
 export type Enrolment = "reading" | "needed" | "enrolled" | "skipped";
 
@@ -1462,7 +1463,7 @@ export const PROCESS: { title: string; line: string }[] = [
   { title: "Connect a wallet", line: "On Base Sepolia, which is where the payment settles." },
   // A name is issued by Zenbit on request, not conferred by registering, so the
   // card says what registering opens rather than what it hands over.
-  { title: "Verify with World ID", line: "Optional. It earns the free reads of the day and lets a person ask for a name under xovi.eth." },
+  { title: "Verify with World ID", line: "Optional. It earns free reads past the first of the day and lets a person ask for a name under xovi.eth." },
   { title: "Choose a day and a species", line: "A board of what is on offer, cut from recordings of the museum's own stream." },
   // The condition the fold used to carry, and it is the wallet's rather than the
   // deployment's. The deployment holds an ingest target and mints a credential for
@@ -1509,8 +1510,9 @@ function Home({ onConnect, connecting }: { onConnect: () => void; connecting: bo
  * The one step between a connected wallet and the board.
  *
  * **One step, and it is optional.** A person who declines goes on, pays for every
- * read, earns no allowance and gets no name, and their run stops before
- * proposing. That is a worse deal and an honest one, and it is theirs to take,
+ * read after the first of the day, earns no allowance past it and gets no name,
+ * and their run stops before proposing. That is a worse deal and an honest one,
+ * and it is theirs to take,
  * which is why the decline's own label carries the short form of the cost rather
  * than leaving it to prose beside the button.
  *
@@ -1551,7 +1553,7 @@ function Enrol({
         {registration !== "registered" && <WorldIdCard payer={address} onRegistered={onRetry} />}
         {undecided && (
           <button type="button" className="btn xv-action-outline ag-step-do" onClick={onSkip}>
-            Skip World ID, pay every read
+            Skip World ID, pay after the first read
           </button>
         )}
       </div>
@@ -1594,8 +1596,9 @@ function Enrol({
           <p className="ag-sub">{registrationLine(registration, source)}</p>
           {credential !== null && <p className="ag-account-address">World ID credential: {credential}</p>}
           <p className="ag-sub">
-            Skipping is allowed and costs this: every read settles, there is no free allowance, no name is issued, and a
-            run stops before proposing, because a credential is minted for a wallet somebody stands behind.
+            Skipping is allowed and costs this: every read after the first of the day settles, there is no free allowance
+            past it, no name is issued, and a run stops before proposing, because a credential is minted for a wallet
+            somebody stands behind.
           </p>
         </div>
         <div className="ag-run-dialog-foot">
@@ -1634,8 +1637,8 @@ function WayBack({ address, onRegistered }: { address: `0x${string}` | null; onR
         <h3 className="ag-panel-title">Verify with World ID</h3>
         <span className="ag-chip ag-chip-idle">went on without it</span>
         <p className="ag-sub">
-          Every read settles, there is no free allowance, no name is issued, and a run stops before proposing, because a
-          credential is minted for a wallet somebody stands behind.
+          Every read after the first of the day settles, there is no free allowance past it, no name is issued, and a run
+          stops before proposing, because a credential is minted for a wallet somebody stands behind.
         </p>
         <p className="ag-sub">World ID asserts that one person stands behind this wallet.</p>
         <WorldIdCard payer={address} onRegistered={onRegistered} />
