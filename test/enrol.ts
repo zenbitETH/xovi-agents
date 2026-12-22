@@ -172,7 +172,7 @@ export async function enrolChecks(check: Check) {
   const table = fakeVerifications();
   const usage = fakeStore();
   const registry = fakeRegistry({ [RECORDING]: HUMAN_A });
-  setCapForTest({ registry: registry.read, store: usage, verifications: table, freePerDay: 2 });
+  setCapForTest({ registry: registry.read, store: usage, verifications: table, freePerWallet: 0, freePerPerson: 2 });
   const T0 = new Date("2026-09-13T12:00:00Z");
   let clock = T0;
   setClockForTest(() => clock);

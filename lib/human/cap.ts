@@ -1,7 +1,16 @@
 import type { EnvLike } from "../agent/pay";
-import { deriveIdentifier } from "./derive";
+import { deriveIdentifier, deriveWallet } from "./derive";
 import { type HumanRegistry, UNREGISTERED, humanBehind, registryFrom } from "./registry";
-import { FabricatedReceipt, type HumanStore, type Receipt, assertNotFabricated, freeReadsPerDay, storeFrom, utcDay } from "./store";
+import {
+  FREE_READS_PER_WALLET,
+  FabricatedReceipt,
+  type HumanStore,
+  type Receipt,
+  assertNotFabricated,
+  freeReadsPerPerson,
+  storeFrom,
+  utcDay,
+} from "./store";
 import { type Standing, type VerificationStore, verificationStoreFrom } from "./verifications";
 
 /**
@@ -25,21 +34,32 @@ export type Cap = {
    *  page. Null when there is no database, in which case AgentBook is the only
    *  source, which is what this was before the enrollment existed. */
   verifications: VerificationStore | null;
-  freePerDay: number;
+  /** Free reads a day for every wallet, counted against the wallet. */
+  freePerWallet: number;
+  /** Free reads a day beyond each wallet's own, for a person who stands behind a
+   *  wallet, counted against the person. */
+  freePerPerson: number;
 };
 
 let override: Cap | null = null;
 
 /** The same seam the resource server uses, for the same reason: these paths are
  *  only interesting when something is wrong, and a chain and a database are poor
- *  ways to arrange that. */
+ *  ways to arrange that. Both numbers are required here, so a check that isolates
+ *  one allowance says so with a zero rather than inheriting a value nobody chose. */
 export function setCapForTest(cap: Cap | null): void {
   override = cap;
 }
 
 export function capFrom(env: EnvLike = process.env): Cap {
   if (override) return override;
-  return { registry: registryFrom(env), store: storeFrom(env), verifications: verificationStoreFrom(env), freePerDay: freeReadsPerDay(env) };
+  return {
+    registry: registryFrom(env),
+    store: storeFrom(env),
+    verifications: verificationStoreFrom(env),
+    freePerWallet: FREE_READS_PER_WALLET,
+    freePerPerson: freeReadsPerPerson(env),
+  };
 }
 
 /**
@@ -134,43 +154,113 @@ export function authorizationFrom(paymentPayload: { payload?: unknown }): Author
 }
 
 /**
- * Take one free read for the human behind this payer, or say no.
+ * Take one free read for this payer, or say no.
+ *
+ * Two allowances, in a fixed order. The wallet's own first read of the day comes
+ * first, whoever stands behind the wallet or nobody. Past it, the allowance of the
+ * person who stands behind the wallet, if anybody does. The second is asked only
+ * once the first has said no, so a person's allowance is never spent on a read the
+ * wallet's own would have covered, and a second wallet of one person reaches its own
+ * first read and then the allowance the first wallet already drew on.
  *
  * Every way of saying no is the same answer to the caller, which is to settle:
- * no store configured, an address the registry does not know, a lookup that threw
- * or timed out, an allowance already spent, or a counter that would not write.
- * Distinguishing them would offer a decision nobody has to make, and each of them
- * means only that this read cannot be given away.
+ * no store configured, no derivation key, an address the registry does not know, a
+ * lookup that threw or timed out, both allowances already spent, or a counter that
+ * would not write. Distinguishing them would offer a decision nobody has to make,
+ * and each of them means only that this read cannot be given away.
+ *
+ * Each side fails on its own account. The wallet's read needs nothing from the
+ * person's side, so it is taken first and in its own try, and nothing the person's
+ * side does afterwards (a registry that hangs, an enrollment table that throws, a
+ * retention that fails) can take back a read the wallet's counter already gave.
+ * The reverse holds in `takeWalletRead`: a wallet counter that does not answer
+ * costs only the wallet's read.
  */
 export async function takeFreeRead(payer: string, env: EnvLike = process.env, now: Date = new Date()): Promise<boolean> {
   const cap = capFrom(env);
   if (!cap.store) return false;
+  const day = utcDay(now);
+  let wallet: string;
   try {
-    // Never the raw nullifier. What is keyed on is a keyed derivation of it, so a
-    // copy of that table on its own cannot be matched against on chain
-    // registrations. A missing key throws and lands in the catch below, which
-    // settles: no key, no allowance, same direction as every other failure here.
-    // The allowance is the configured number for either source: version 4 of
-    // World ID offers no credential below proof of human, so there is no lower
-    // tier to give fewer reads to.
-    const standing = await standingBehind(payer, cap, env, now);
-    if (standing === null) return false;
-    const stored = standing.digest;
-
-    // Retention runs before the take rather than after it, and on the request path
-    // rather than on a schedule. Before, so a request that takes nothing still
-    // purges; on the request path, so the declared period does not depend on a cron
-    // somebody can switch off without anyone noticing. A day with no reads at all
-    // purges on the next read there is. Lapsed enrollments are purged the same
-    // way, inside `standingBehind`, whenever the table is asked.
-    await cap.store.forgetOlderThan(RETENTION_DAYS, now);
-
-    // One call, because the comparison and the increment must not be separable.
-    // Asking how many are left and then taking one is two operations, and two
-    // requests from the same person at the limit minus one would both be told
-    // there was one left. The limit travels into the statement instead.
-    return await cap.store.tryTakeFreeRead(stored, utcDay(now), cap.freePerDay);
+    // Never the raw address, as never the raw nullifier: the wallet's counter is
+    // keyed on a keyed derivation of it. A missing key, or a payer that is not a
+    // twenty byte address, throws here before anything is asked or written, and
+    // settles: no key, no allowance of either kind.
+    wallet = deriveWallet(payer, env);
   } catch {
+    return false;
+  }
+
+  // Each take is one call, because the comparison and the increment must not be
+  // separable. Asking how many are left and then taking one is two operations,
+  // and two requests at the limit minus one would both be told there was one
+  // left. The limit travels into the statement instead.
+  const walletGave = await takeWalletRead(cap.store, wallet, day, cap.freePerWallet, now);
+
+  // The person's side runs whatever the wallet answered, because asking who stands
+  // behind a wallet is also what deletes a lapsed enrollment, and the person's
+  // retention is what keeps the declared period: a wallet whose own read covers it
+  // every day must still be the request that forgets its row. Only the person's
+  // take waits on the wallet's no.
+  const standing = await standingOrNull(payer, cap, env, now);
+  const personGave = await takePersonRead(cap.store, walletGave ? null : standing, day, cap.freePerPerson, now);
+  return walletGave || personGave;
+}
+
+/**
+ * Who stands behind the wallet, or null when nobody does or the question could not
+ * be answered. The person's allowance is the configured number for either source:
+ * version 4 of World ID offers no credential below proof of human, so there is no
+ * lower tier to give fewer reads to.
+ */
+async function standingOrNull(payer: string, cap: Cap, env: EnvLike, at: Date): Promise<StandingBehind | null> {
+  try {
+    return await standingBehind(payer, cap, env, at);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The person's retention, then the person's take when there is somebody to take
+ * for. One try for both, so a take never runs after a retention that failed: the
+ * period the notice declares is a precondition of writing a row. Retention runs
+ * before the take and on the request path rather than on a schedule, so a request
+ * that takes nothing still purges, and the declared period does not depend on a
+ * cron somebody can switch off without anyone noticing.
+ */
+async function takePersonRead(store: HumanStore, standing: StandingBehind | null, day: string, limit: number, now: Date): Promise<boolean> {
+  try {
+    await store.forgetOlderThan(RETENTION_DAYS, now);
+    if (standing === null) return false;
+    return await store.tryTakeFreeRead(standing.digest, day, limit);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The wallet's own read, where a counter that does not answer withholds only that.
+ *
+ * Its table arrived after the person's, so a deployment whose code is ahead of its
+ * schema has a person's counter and no wallet's. Letting that failure end the whole
+ * take would settle every read a verified person was owed and look exactly like a
+ * world where nobody had any allowance left; so it costs the wallet's read and is
+ * said once per request, by its error code alone, since a message may carry the
+ * statement's values and the digest is not written to a log.
+ *
+ * The wallet's retention runs in here, before its take, and not beside the
+ * person's: with the table missing, the first statement to name it is the one that
+ * fails, and if that were the retention outside this function the person's
+ * allowance would be lost on the wallet's account after all.
+ */
+async function takeWalletRead(store: HumanStore, wallet: string, day: string, limit: number, now: Date): Promise<boolean> {
+  try {
+    await store.forgetWalletReadsOlderThan(RETENTION_DAYS, now);
+    return await store.tryTakeWalletRead(wallet, day, limit);
+  } catch (err) {
+    const code = typeof err === "object" && err !== null && "code" in err && typeof err.code === "string" ? err.code : "no code";
+    console.error(`free read: the wallet counter did not answer (${code}), so this read is not the wallet's own`);
     return false;
   }
 }

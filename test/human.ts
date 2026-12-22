@@ -63,7 +63,13 @@ export function fakeRegistry(overrides?: Record<string, bigint>): FakeRegistry {
 
 export type FakeStore = HumanStore & {
   receipts: Receipt[];
+  /** Free reads counted against a person. */
   counted: number;
+  /** Free reads counted against a wallet, apart, as the two tables are. */
+  walletCounted: number;
+  /** The keys the wallet counter was given, so "the address never reaches the
+   *  table" is a read of what reached it rather than a belief. */
+  walletKeys: string[];
   reset(): void;
 };
 
@@ -72,23 +78,29 @@ export function fakeStore(): FakeStore {
   // observable in the checks rather than merely absent from them.
   let receipts: Receipt[] = [];
   const usage = new Map<string, number>();
+  const walletUsage = new Map<string, number>();
   const key = (identifier: string, window: string) => `${identifier}:${window}`;
+  // Check and increment in one step, with no await between them, so the fake is
+  // not more forgiving than the statement it stands in for. Split these and two
+  // takes racing at the limit both succeed, which is the bug this shape exists to
+  // make impossible. One function for both counters, as the two statements are one
+  // statement against two tables.
+  const take = (counter: Map<string, number>, identifier: string, window: string, limit: number) => {
+    const k = key(identifier, window);
+    const used = counter.get(k) ?? 0;
+    if (used >= limit) return false;
+    counter.set(k, used + 1);
+    return true;
+  };
+  const forget = (counter: Map<string, number>, days: number, now: Date) => {
+    const cutoff = new Date(now.getTime() - days * 86_400_000).toISOString().slice(0, 10);
+    for (const k of [...counter.keys()]) if (k.split(":")[1] < cutoff) counter.delete(k);
+  };
   return {
-    // Check and increment in one step, with no await between them, so the fake is
-    // not more forgiving than the statement it stands in for. Split these and two
-    // takes racing at the limit both succeed, which is the bug this shape exists
-    // to make impossible.
-    tryTakeFreeRead: async (identifier, window, limit) => {
-      const k = key(identifier, window);
-      const used = usage.get(k) ?? 0;
-      if (used >= limit) return false;
-      usage.set(k, used + 1);
-      return true;
-    },
-    forgetOlderThan: async (days, now) => {
-      const cutoff = new Date(now.getTime() - days * 86_400_000).toISOString().slice(0, 10);
-      for (const k of [...usage.keys()]) if (k.split(":")[1] < cutoff) usage.delete(k);
-    },
+    tryTakeFreeRead: async (identifier, window, limit) => take(usage, identifier, window, limit),
+    tryTakeWalletRead: async (walletDigest, window, limit) => take(walletUsage, walletDigest, window, limit),
+    forgetOlderThan: async (days, now) => forget(usage, days, now),
+    forgetWalletReadsOlderThan: async (days, now) => forget(walletUsage, days, now),
     recordReceipt: async receipt => {
       const clash = receipts.some(r => r.nonce === receipt.nonce || r.transactionHash === receipt.transactionHash);
       if (clash) return false;
@@ -101,9 +113,16 @@ export function fakeStore(): FakeStore {
     get counted() {
       return [...usage.values()].reduce((a, b) => a + b, 0);
     },
+    get walletCounted() {
+      return [...walletUsage.values()].reduce((a, b) => a + b, 0);
+    },
+    get walletKeys() {
+      return [...walletUsage.keys()].map(k => k.split(":")[0]);
+    },
     reset() {
       receipts = [];
       usage.clear();
+      walletUsage.clear();
     },
   };
 }

@@ -59,3 +59,36 @@ export const enrollmentThrottle = throttleFrom(ENROLLMENT_CALLS_PER_MINUTE, ENRO
 export const ENS_GATEWAY_CALLS_PER_MINUTE = 60;
 export const ENS_GATEWAY_WINDOW_MS = 60_000;
 export const ensGatewayThrottle = throttleFrom(ENS_GATEWAY_CALLS_PER_MINUTE, ENS_GATEWAY_WINDOW_MS);
+
+/**
+ * How often the windows route may ask whether a read is free: per client, and for
+ * every client together, per minute and per instance.
+ *
+ * Every wallet's first read of the day is free and a keypair costs nothing, so the
+ * free question is one a stranger can make the database answer as fast as they can
+ * sign: each answer is a registry lookup, a handful of deletes and up to three
+ * inserts. Past either number the question is not asked and the read goes the paid
+ * way, which is the direction every other failure of the allowance already takes,
+ * so nothing a payment would have bought is refused. Ten a minute from one client is
+ * more free questions than one person's wallets have free reads in a day; the shared
+ * number bounds the database's write budget when the farming comes from many clients,
+ * and like every number in this file it is per instance.
+ */
+export const FREE_READ_ASKS_PER_CLIENT_PER_MINUTE = 10;
+export const FREE_READ_ASKS_PER_MINUTE = 120;
+export const FREE_READ_WINDOW_MS = 60_000;
+export const freeReadClientThrottle = throttleFrom(FREE_READ_ASKS_PER_CLIENT_PER_MINUTE, FREE_READ_WINDOW_MS);
+export const freeReadSharedThrottle = throttleFrom(FREE_READ_ASKS_PER_MINUTE, FREE_READ_WINDOW_MS);
+
+/** One answer from both: the client's own first, so a client already past its number
+ *  does not spend the shared one. */
+export function freeReadAdmitted(client: string, at: Date): boolean {
+  if (!freeReadClientThrottle.take(client, at).ok) return false;
+  return freeReadSharedThrottle.take("every client", at).ok;
+}
+
+/** The first hop of x-forwarded-for, which the host sets, else one shared bucket. */
+export function clientKeyOf(request: Request): string {
+  const forwarded = request.headers.get("x-forwarded-for") ?? "";
+  return forwarded.split(",")[0]?.trim() || "unknown";
+}
